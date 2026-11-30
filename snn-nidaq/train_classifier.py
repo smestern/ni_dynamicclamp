@@ -1,45 +1,44 @@
-"""On-rig demo: train the DAQ-in-the-loop MNIST classifier end-to-end
-against a **real cell** via NI-DAQ.
+"""Train the DAQ-in-the-loop MNIST classifier, offline or on the rig.
 
-Run from the rig host (NI card present, ``libni.so`` built, real-time
-kernel, etc.)::
+Trains :class:`SNN_DAQ_Classifier` end-to-end (encoder + 1-channel
+bottleneck + post-DAQ head) on a small MNIST digit subset. The cell is a
+:class:`NiDAQClampLayer` with ``grad_mode="surrogate"``, so gradients
+pass straight through the DAQ to the encoder.
+
+Two backends share this one script:
+
+* ``--backend dummy`` (default) — pure-numpy passive LIF, no NI card.
+* ``--backend real``  — the live cell via ``libni.so`` (rig host, NI card,
+  real-time kernel). Each sample is a real-time recording, so the real
+  preset is aggressively small.
+
+Each backend has its own preset defaults (see ``PRESETS``); any CLI flag
+overrides its preset value.
+
+Run::
 
     cd snn-nidaq
-    python demo_classifier_real.py --epochs 1 --batch-size 1 --num-steps 5000
+    python train_classifier.py                                # dummy
+    python train_classifier.py --backend real --epochs 1      # rig
+    # warm-start the rig from an offline run to save cell time:
+    python train_classifier.py --backend real \\
+        --init-from runs/<dummy_ts>_classifier.pt
 
-This is the rig counterpart of ``demo_classifier_dummy.py``: identical
-model (see :mod:`classifier_model`), just with ``use_dummy=False`` on
-the :class:`NiDAQClampLayer`. Each sample is a real-time recording, so
-defaults are aggressively small to keep an epoch under a minute of
-wall-clock.
+Wall-clock budget on the rig (rough): ``epochs * train_size * num_steps
+* dt_ms`` of real-time DAQ I/O, plus per-batch Python overhead.
 
-Wall-clock budget (rough): ``epochs * train_size * num_steps * dt_ms``
-of real-time DAQ I/O, plus per-batch Python overhead. With the
-defaults (epochs=1, batch=1, num_steps=5000, n_per_class=20, 3 classes)
-that's ~30 s of DAQ time.
+Saves on completion (or Ctrl-C)::
 
-CLI::
-
-    --dummy            Use the dummy backend (for a sanity dry run).
-    --epochs N         Training epochs.
-    --batch-size B     Mini-batch size (serialised through the cell).
-    --num-steps T      Time steps per sample at dt=0.1 ms.
-    --n-per-class N    Samples per class in the training set.
-    --lr LR            Adam learning rate.
-    --init-from PATH   Load a state_dict (e.g. from the dummy demo) to
-                       warm-start training and shorten rig time.
-    --no-train         Skip training; only evaluate on the test set.
-    --out-dir DIR      Where to save weights + metrics CSV.
-
-Saves on completion (or Ctrl-C):
     runs/<timestamp>_classifier.pt    -- model state_dict
     runs/<timestamp>_metrics.csv      -- per-epoch loss / acc
+    runs/<timestamp>_config.json      -- resolved CLI args (read by debug_plot.py)
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import datetime
+import json
 import os
 import sys
 import time
@@ -48,68 +47,84 @@ import torch
 import torch.nn as nn
 
 from ni_torch_layer import NiDAQClampLayer
-from classifier_model import SNN_DAQ_Classifier, make_mnist_subset
+from classifier_model import SNN_DAQ_Classifier, evaluate, make_mnist_subset
 
 
-def evaluate(model: SNN_DAQ_Classifier, loader) -> float:
-    model.eval()
-    correct = total = 0
-    with torch.no_grad():
-        for x, y in loader:
-            logits = model(x)
-            pred = logits.argmax(dim=1)
-            correct += (pred == y).sum().item()
-            total += y.numel()
-    model.train()
-    return correct / max(total, 1)
+# Per-backend defaults. The dummy's passive cell needs a lower proxy-spike
+# threshold to actually cross; the real rig uses the standard -30 mV.
+PRESETS = {
+    "dummy": dict(epochs=15, num_steps=5000, n_per_class=200,
+                  n_per_class_test=50, batch_size=16, lr=5e-4,
+                  init_scale_pA=150.0, vthresh_mV=-55.0, grad_clip=1.0),
+    "real": dict(epochs=30, num_steps=1000, n_per_class=20,
+                 n_per_class_test=10, batch_size=1, lr=3e-4,
+                 init_scale_pA=100.0, vthresh_mV=-30.0, grad_clip=None),
+}
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dummy", action="store_true",
-                   help="Use ni_torch_dummy instead of libni.so (dry run).")
-    p.add_argument("--epochs", type=int, default=30)
-    p.add_argument("--batch-size", type=int, default=1)
-    p.add_argument("--num-steps", type=int, default=1000,
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--backend", choices=tuple(PRESETS), default="dummy")
+    # None -> filled from PRESETS[backend].
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=None,
+                   help="Mini-batch size (serialised through the cell).")
+    p.add_argument("--num-steps", type=int, default=None,
                    help="Time steps per sample (dt=0.1 ms). 5000 = 500 ms.")
-    p.add_argument("--n-per-class", type=int, default=20)
-    p.add_argument("--n-per-class-test", type=int, default=10)
-    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--n-per-class", type=int, default=None)
+    p.add_argument("--n-per-class-test", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--init-scale-pA", type=float, default=None)
+    p.add_argument("--vthresh-mV", type=float, default=None,
+                   help="Proxy-spike threshold. Presets: -55 (dummy), -30 (real).")
+    p.add_argument("--grad-clip", type=float, default=None,
+                   help="Clip grad norm. Preset: 1.0 (dummy), off (real).")
+    p.add_argument("--vreset-mV", type=float, default=-70.0)
     p.add_argument("--num-hidden", type=int, default=64)
-    p.add_argument("--init-scale-pA", type=float, default=100.0)
     p.add_argument("--digits", type=int, nargs="+", default=[0, 1, 7])
+    p.add_argument("--seed", type=int, default=0,
+                   help="Seed for torch + data subset. -1 = random each run.")
     p.add_argument("--init-from", type=str, default=None,
-                   help="Load a state_dict (e.g. snn-nidaq/runs/<ts>_classifier.pt).")
+                   help="Load a state_dict (e.g. runs/<ts>_classifier.pt).")
     p.add_argument("--no-train", action="store_true",
                    help="Skip training; evaluate only (useful with --init-from).")
     p.add_argument("--out-dir", type=str, default="runs")
     p.add_argument("--ai-chan", type=str, default="Dev1/ai0")
     p.add_argument("--ao-chan", type=str, default="Dev1/ao0")
-    # Use the real rig's defaults when --dummy is NOT set; the dummy
-    # backend's passive cell needs a lower threshold to actually spike
-    # (mirrors demo_classifier_dummy.py).
-    p.add_argument("--vthresh-mV", type=float, default=-30.0)
-    p.add_argument("--vreset-mV", type=float, default=-70.0)
-    return p.parse_args()
+    args = p.parse_args()
+    for k, v in PRESETS[args.backend].items():
+        if getattr(args, k) is None:
+            setattr(args, k, v)
+    return args
 
 
 def save_checkpoint(out_dir: str, ts: str, model: nn.Module,
-                    metrics: list[dict]) -> tuple[str, str]:
+                    metrics: list[dict], config: dict) -> list[str]:
     os.makedirs(out_dir, exist_ok=True)
     pt_path = os.path.join(out_dir, f"{ts}_classifier.pt")
     csv_path = os.path.join(out_dir, f"{ts}_metrics.csv")
+    cfg_path = os.path.join(out_dir, f"{ts}_config.json")
     torch.save(model.state_dict(), pt_path)
+    with open(cfg_path, "w") as f:
+        json.dump(config, f, indent=2)
+    paths = [pt_path, cfg_path]
     if metrics:
         with open(csv_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(metrics[0].keys()))
             writer.writeheader()
             writer.writerows(metrics)
-    return pt_path, csv_path
+        paths.append(csv_path)
+    return paths
 
 
 def main():
     args = parse_args()
-    torch.manual_seed(0)
+    if args.seed < 0:
+        args.seed = torch.seed()
+    else:
+        torch.manual_seed(args.seed)
+    print(f"[seed] {args.seed}")
 
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     here = os.path.dirname(os.path.abspath(__file__))
@@ -122,7 +137,7 @@ def main():
         n_per_class_train=args.n_per_class,
         n_per_class_test=args.n_per_class_test,
         batch_size=args.batch_size,
-        root=os.path.join(here, os.pardir, "data", "mnist"),
+        seed=args.seed,
     )
     print(f"[data] train={len(train_loader.dataset)}  "
           f"test={len(test_loader.dataset)}  classes={digits}")
@@ -142,7 +157,7 @@ def main():
         vthresh_mV=args.vthresh_mV,
         vreset_mV=args.vreset_mV,
         grad_mode="surrogate",
-        use_dummy=args.dummy,
+        use_dummy=args.backend == "dummy",
         runtime=runtime_budget,
         ai_chan=args.ai_chan,
         ao_chan=args.ao_chan,
@@ -184,6 +199,8 @@ def main():
                     logits = model(x)
                     loss = loss_fn(logits, y)
                     loss.backward()
+                    if args.grad_clip is not None:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                     opt.step()
                     running_loss += loss.item()
                     n_batches += 1
@@ -205,8 +222,8 @@ def main():
     finally:
         # Always release the DAQ task handles, even on Ctrl-C / exception.
         try:
-            pt, csvp = save_checkpoint(out_dir, ts, model, metrics)
-            print(f"[save] {pt}\n[save] {csvp}")
+            for path in save_checkpoint(out_dir, ts, model, metrics, vars(args)):
+                print(f"[save] {path}")
         except NameError:
             pass    # model never got built
         clamp.close()

@@ -19,3 +19,5 @@ benchmarks/results/*
 !benchmarks/results/size.png
 !benchmarks/results/rate.png
 membrane_potential.png
+snn-nidaq/runs/
+snn-nidaq/.pytest_cache/

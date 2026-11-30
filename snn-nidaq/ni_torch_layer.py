@@ -5,8 +5,8 @@ point in ``interface.cpp``. The DAQ I/O itself is non-differentiable; we
 expose two gradient modes:
 
 * ``"detach"`` (default) — backward returns no gradient for the input
-  current. Matches the original ``snn-nidaq/nidaq_SNN.py`` pattern of
-  computing the loss against a detached real-cell trace.
+  current. Use this when the loss is computed against the real-cell
+  trace as a fixed (detached) target.
 * ``"surrogate"`` — backward passes the upstream gradient straight back
   to the input (identity / pass-through). This treats the DAQ as an
   identity I→V map for gradient purposes, which lets gradients flow to

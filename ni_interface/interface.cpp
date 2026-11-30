@@ -386,7 +386,7 @@ void turn_on_proxy_spike(long double _vthresh, long double _vreset)
 
 double step_clamp(double t, double I)
 {
-        // t in seconds, I in pA
+        // t in seconds, I in amps (SI, as Brian2 passes it); written as I*1e9*SF_OUT volts
         step_time_net = (t - LAST_NET_T); // step in neural network time, in seconds
         if (step_time_net <= 0.0)
         {

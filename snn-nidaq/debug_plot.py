@@ -6,7 +6,7 @@ before/after training. Example::
 
     cd snn-nidaq
     python debug_plot.py                       # untrained dummy
-    python debug_plot.py --init-from runs/<ts>_classifier.pt
+    python debug_plot.py --init-from runs/<ts>_classifier.pt   # reads <ts>_config.json
     python debug_plot.py --backend real        # uses libni.so
 
 For each requested class, picks one sample from the test set, runs it
@@ -19,6 +19,7 @@ through the encoder + DAQ, and plots:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 
 import torch
@@ -30,14 +31,18 @@ from classifier_model import SNN_DAQ_Classifier, make_mnist_subset
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--backend", choices=("dummy", "real"), default="dummy")
-    p.add_argument("--digits", type=int, nargs="+", default=[0, 1, 3, 7],
+    # --digits / --num-steps / --num-hidden default to None so that a
+    # checkpoint's sibling <ts>_config.json can fill them in; explicit
+    # flags always win. Fallbacks are in CONFIG_DEFAULTS.
+    p.add_argument("--digits", type=int, nargs="+", default=None,
                    help="Must match the digits the checkpoint was trained on. "
-                        "If --init-from is given, the number of classes is "
-                        "cross-checked against the checkpoint and the digit "
-                        "list is truncated to fit.")
-    p.add_argument("--num-steps", type=int, default=5000,
-                   help="Time steps per sample (dt=0.1 ms). 5000 = 500 ms.")
-    p.add_argument("--num-hidden", type=int, default=64,
+                        "Default: from <ts>_config.json, else 0 1 7. The "
+                        "number of classes is cross-checked against the "
+                        "checkpoint and the digit list is truncated to fit.")
+    p.add_argument("--num-steps", type=int, default=None,
+                   help="Time steps per sample (dt=0.1 ms). 5000 = 500 ms. "
+                        "Default: from <ts>_config.json, else 5000.")
+    p.add_argument("--num-hidden", type=int, default=None,
                    help="Ignored when --init-from is given (inferred from ckpt).")
     p.add_argument("--init-scale-pA", type=float, default=300.0)
     p.add_argument("--init-from", type=str, default=None,
@@ -50,8 +55,26 @@ def parse_args():
     return p.parse_args()
 
 
+CONFIG_DEFAULTS = dict(digits=[0, 1, 7], num_steps=5000, num_hidden=64)
+
+
+def _fill_from_config(args):
+    """Fill unset args from ``<ts>_config.json`` next to ``--init-from``."""
+    cfg = {}
+    if args.init_from and args.init_from.endswith("_classifier.pt"):
+        cfg_path = args.init_from[:-len("_classifier.pt")] + "_config.json"
+        if os.path.exists(cfg_path):
+            with open(cfg_path) as f:
+                cfg = json.load(f)
+            print(f"[init] using run config {cfg_path}")
+    for k, fallback in CONFIG_DEFAULTS.items():
+        if getattr(args, k) is None:
+            setattr(args, k, cfg.get(k, fallback))
+
+
 def main():
     args = parse_args()
+    _fill_from_config(args)
     use_dummy = args.backend == "dummy"
     if args.vthresh_mV is None:
         args.vthresh_mV = -55.0 if use_dummy else -30.0

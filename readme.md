@@ -22,6 +22,10 @@ With 2 caveats:
 
 The package hooks itself into brian2 standalone code generation, and cross compiles, enabling ultra-fast interface.
 
+## Usage: PyTorch / snnTorch
+
+[snn-nidaq/](snn-nidaq/) wraps the clamp as a PyTorch `nn.Module` (`NiDAQClampLayer`) so a real cell can sit inside a training loop. It includes an MNIST cell-as-bottleneck classifier and a proxy-neuron fitting tool. See [snn-nidaq/README.md](snn-nidaq/README.md) for which script to run when.
+
 ## Benchmarking
 
 A small benchmark suite under `benchmarks/` measures how clamp performance scales with **network size** and **clock rate** (`defaultclock.dt`). Each benchmark point compiles a parameterized LIF E/I network through the standard Brian2 + NI-DAQ pipeline and reports mean step time, jitter (std / p99), real-time factor, and accumulated `total_debt` from `interface.cpp`. Hardware (Dev1) must be reachable.

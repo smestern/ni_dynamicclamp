@@ -33,6 +33,11 @@ import snntorch as snn
 from snntorch import spikegen
 
 
+# Repo-root MNIST cache, independent of the caller's CWD.
+DEFAULT_MNIST_ROOT = os.path.abspath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), os.pardir, "data", "mnist"))
+
+
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
@@ -42,7 +47,7 @@ def make_mnist_subset(
     n_per_class_train: int = 400,
     n_per_class_test: int = 100,
     batch_size: int = 16,
-    root: str = "../data/mnist",
+    root: str = DEFAULT_MNIST_ROOT,
     seed: int = 0,
 ) -> Tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader, Tuple[int, ...]]:
     """Return train/test DataLoaders restricted to ``digits``.
@@ -127,8 +132,7 @@ class SNN_DAQ_Classifier(nn.Module):
         runaway currents (e.g. >>1 nA) that would kill a real cell.
     beta, alpha : float
         Initial values for ``snn.Synaptic`` membrane / synaptic decays
-        (both learnable, matching the convention in
-        ``nidaq_SNN.py``).
+        (both learnable, snntorch convention).
     """
 
     def __init__(
@@ -259,4 +263,18 @@ class SNN_DAQ_Classifier(nn.Module):
         return self.head(feats)
 
 
-__all__ = ["make_mnist_subset", "SNN_DAQ_Classifier"]
+def evaluate(model: SNN_DAQ_Classifier, loader) -> float:
+    """Top-1 accuracy of ``model`` over ``loader``; restores train mode."""
+    model.eval()
+    correct = total = 0
+    with torch.no_grad():
+        for x, y in loader:
+            logits = model(x)
+            pred = logits.argmax(dim=1)
+            correct += (pred == y).sum().item()
+            total += y.numel()
+    model.train()
+    return correct / max(total, 1)
+
+
+__all__ = ["DEFAULT_MNIST_ROOT", "make_mnist_subset", "SNN_DAQ_Classifier", "evaluate"]
