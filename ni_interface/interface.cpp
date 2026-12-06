@@ -327,7 +327,7 @@ int set_thread_priority_max()
 int init_ni(float64 net_clock_dt, float64 scalein, float64 scaleout, float64 runtime, char *aI, char *aO)
 {
         // attempt RT scheduling (requires root or CAP_SYS_NICE)
-        //set_thread_priority_max(); SOMEHOW THIS MAKES THINGS WORSE??? --- IGNORE ---
+        // set_thread_priority_max(); SOMEHOW THIS MAKES THINGS WORSE??? --- IGNORE ---
 
         // set the sample rate to the network clock rate
         SAMPLE_RATE = 1 / (net_clock_dt / 1000);
@@ -430,10 +430,10 @@ double step_clamp(double t, double I)
                 }
         }
 
-        LAST_NET_T = t;
-        LAST_READ_T += step_time_real;
-        steps_taken++;
-        total_rate += step_time_real;
+        LAST_NET_T = t; // update the last network time, e.g. time that the network thinks it is at this step
+        LAST_READ_T += step_time_real; // update the last read time by the actual step time, this is used to track real-time progress, and busy wait
+        steps_taken++; /// increment the number of steps taken
+        total_rate += step_time_real; // accumulate the total step time for rate calculation
 
         #ifdef DEBUG
         // only store the read times every 1000 steps
@@ -447,6 +447,7 @@ double step_clamp(double t, double I)
         {
                 // to trick brian2 we need to let the neuron go over the threshold for
                 // one step; use last_spike to track threshold crossings
+                // somewhat half-baked approach to generate proxy spikes but works
                 if (data * SF_IN > vthresh)
                 {
                 #ifdef DEBUG
@@ -500,7 +501,7 @@ double clean_up()
                 free(read_times);
         #endif
 
-        clean_up_ni();
+        clean_up_ni(); // perform any necessary cleanup for the NI interface before exiting
         return 0.0;
 }
 

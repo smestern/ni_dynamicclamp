@@ -1,39 +1,42 @@
-"""Shared model + data utilities for the DAQ-in-the-loop MNIST classifier.
+"""Model and data utilities for the DAQ-in-the-loop MNIST classifier.
 
-Architecture (PoC):
+    image (784)
+      -> rate-encode to (T_enc, B, 784) spikes          (encoder step enc_dt_ms, default 1 ms)
+      -> Linear(784, H) -> snn.Synaptic LIF (fixed decays)
+      -> Linear(H, 1) -> bias_pA + gain_pA * z -> max_abs_pA * tanh(. / max_abs_pA)
+      -> zero-order hold up to the DAQ dt                (T = num_steps, e.g. 1000 x 0.1 ms)
+      -> NiDAQClampLayer (real or dummy cell)            -> raw V, spike onsets, baseline
+      -> K time bins: mean(V - baseline)/10 mV, log1p(spike count)
+      -> Linear(2K, 32) -> ReLU -> Linear(32, C)
 
-    image (28x28)
-        -> rate-encode to (T, B, 784) spikes
-        -> Linear(784, num_hidden)
-        -> snn.Synaptic LIF (membrane state mem1)
-        -> Linear(num_hidden, 1) * scale_pA      <-- 1-channel bottleneck
-        -> NiDAQClampLayer (real or dummy)        <-- the cell
-        -> (mean, std, max, min of V, spike count) -> Linear(5, 32) -> ReLU
-        -> Linear(32, num_classes)
+Design notes (each one fixes a failure seen in earlier versions):
 
-The DAQ layer is the **only** non-differentiable step; we rely on
-``grad_mode="surrogate"`` in :class:`NiDAQClampLayer` to pass the
-upstream gradient straight through, so the encoder + bottleneck train
-end-to-end against a cross-entropy loss on the classifier head.
-
-The bottleneck is intentionally 1-channel because the rig has one cell;
-batches are serialized through the same DAQ inside ``_NiDAQClampFn``.
+* Features use **fixed physical scaling**. A LayerNorm across
+  heterogeneous stats (V in volts next to spike counts in the hundreds)
+  mapped every sample to the same vector once any spikes occurred.
+* No BatchNorm on the bottleneck. With batch_size=1 on the rig it
+  removed each sample's mean current (the class code), and running
+  stats made eval differ from train.
+* Encoder decays are fixed by default. Learnable betas drifted to >= 1
+  (snntorch clamps them to 1 with zero gradient), so the encoder became
+  an integrator and I(t) turned into an unbounded time ramp.
+* The encoder runs at a coarser dt than the DAQ; the cell low-pass
+  filters the current anyway, and it is 10x cheaper.
 """
 from __future__ import annotations
 
+import math
 import os
-from typing import Optional, Sequence, Tuple
+from typing import Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 import snntorch as snn
 from snntorch import spikegen
 
 
-# Repo-root MNIST cache, independent of the caller's CWD.
 DEFAULT_MNIST_ROOT = os.path.abspath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), os.pardir, "data", "mnist"))
 
@@ -52,16 +55,11 @@ def make_mnist_subset(
 ) -> Tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader, Tuple[int, ...]]:
     """Return train/test DataLoaders restricted to ``digits``.
 
-    Labels are remapped to ``0..len(digits)-1`` so the classifier head
-    can be a small ``Linear(_, len(digits))``.
+    Labels are remapped to ``0..len(digits)-1``.
     """
     from torchvision import datasets, transforms
 
-    tfm = transforms.Compose([
-        transforms.ToTensor(),                # (1, 28, 28) in [0, 1]
-        transforms.Normalize((0.0,), (1.0,)), # keep [0, 1] for rate encoding
-    ])
-
+    tfm = transforms.ToTensor()      # (1, 28, 28) in [0, 1], used as spike prob
     train = datasets.MNIST(root=root, train=True, download=True, transform=tfm)
     test = datasets.MNIST(root=root, train=False, download=True, transform=tfm)
 
@@ -84,18 +82,14 @@ def make_mnist_subset(
 
             def __getitem__(self_inner, i):
                 x, y = ds[keep_idx[i]]
-                return x.view(-1), remap[int(y)]   # flatten to (784,)
+                return x.view(-1), remap[int(y)]
 
         return _Remapped()
 
     train_loader = torch.utils.data.DataLoader(
-        _subset(train, n_per_class_train),
-        batch_size=batch_size, shuffle=True, drop_last=False,
-    )
+        _subset(train, n_per_class_train), batch_size=batch_size, shuffle=True)
     test_loader = torch.utils.data.DataLoader(
-        _subset(test, n_per_class_test),
-        batch_size=batch_size, shuffle=False, drop_last=False,
-    )
+        _subset(test, n_per_class_test), batch_size=batch_size, shuffle=False)
     return train_loader, test_loader, digits
 
 
@@ -104,35 +98,31 @@ def make_mnist_subset(
 # ---------------------------------------------------------------------------
 
 class SNN_DAQ_Classifier(nn.Module):
-    """Encoder SNN -> 1-channel DAQ bottleneck -> MLP readout.
+    """Encoder SNN -> 1-channel current bottleneck -> cell -> binned readout.
 
     Parameters
     ----------
     daq : NiDAQClampLayer
-        Pre-built DAQ layer (real or dummy). The classifier does NOT own
-        its lifecycle; the caller is responsible for ``daq.close()``.
-        ``daq.grad_mode`` should be ``"surrogate"`` for end-to-end
-        training; ``"detach"`` works too but only trains the head.
-    num_inputs : int
-        Flattened input dim (784 for MNIST).
-    num_hidden : int
-        Width of the SNN hidden layer.
-    num_classes : int
-        Output dim of the classifier head.
+        Pre-built layer (real or dummy). The caller owns ``daq.close()``.
+        Use ``grad_mode="twin"`` for end-to-end training.
     num_steps : int
-        Time steps fed through the encoder + DAQ per sample. At
-        ``daq.dt_ms=0.1`` and ``num_steps=200`` this is 20 ms of real
-        cell time per sample (rig wall-clock).
-    init_scale_pA : float
-        Initial value of the learnable scalar that converts the
-        bottleneck projection into picoamps before it hits the DAQ.
+        DAQ steps per sample (``num_steps * daq.dt_ms`` ms of cell time).
+    enc_dt_ms : float
+        Encoder time step. Must be an integer multiple of ``daq.dt_ms``
+        that divides ``num_steps``.
+    n_bins : int
+        Number of time bins in the readout (2 features per bin).
+    bias_pA, gain_pA : float
+        Bottleneck operating point: ``I = bias_pA + gain_pA * z`` before the
+        tanh limit. Fixed and not saved in the state_dict. Set the bias to
+        the cell's rheobase so classes can land on either side of it.
     max_abs_pA : float
-        Hard physiological clamp (pA) applied via tanh to the
-        bottleneck current before it is sent to the DAQ. Prevents
-        runaway currents (e.g. >>1 nA) that would kill a real cell.
-    beta, alpha : float
-        Initial values for ``snn.Synaptic`` membrane / synaptic decays
-        (both learnable, snntorch convention).
+        Hard tanh limit on the current, a safety rail for the cell. Fixed.
+    tau_syn_ms, tau_mem_ms : float
+        Encoder synaptic and membrane time constants.
+    learn_decay : bool
+        Learn the encoder decays. Call :meth:`project_` after each
+        optimizer step to keep them below 1.
     """
 
     def __init__(
@@ -142,138 +132,118 @@ class SNN_DAQ_Classifier(nn.Module):
         num_inputs: int = 28 * 28,
         num_hidden: int = 64,
         num_classes: int = 3,
-        num_steps: int = 50,
-        init_scale_pA: float = 50.0,
+        num_steps: int = 1000,
+        enc_dt_ms: float = 1.0,
+        n_bins: int = 10,
+        bias_pA: float = 133.0,
+        gain_pA: float = 50.0,
         max_abs_pA: float = 500.0,
-        beta: float = 0.9,
-        alpha: float = 0.8,
+        tau_syn_ms: float = 5.0,
+        tau_mem_ms: float = 10.0,
+        learn_decay: bool = False,
     ):
         super().__init__()
         self.daq = daq
-        self.num_inputs = num_inputs
-        self.num_hidden = num_hidden
-        self.num_classes = num_classes
+        ratio = enc_dt_ms / daq.dt_ms
+        if ratio < 1 or abs(ratio - round(ratio)) > 1e-6:
+            raise ValueError(f"enc_dt_ms={enc_dt_ms} must be an integer multiple "
+                             f"of the DAQ dt ({daq.dt_ms} ms)")
+        self.ratio = int(round(ratio))
+        if num_steps % self.ratio:
+            raise ValueError(f"num_steps={num_steps} must be divisible by "
+                             f"enc_dt_ms/dt_ms={self.ratio}")
+        if n_bins < 1 or n_bins > num_steps:
+            raise ValueError(f"n_bins={n_bins} must be in [1, num_steps]")
         self.num_steps = num_steps
+        self.T_enc = num_steps // self.ratio
+        self.n_bins = n_bins
+        self.num_classes = num_classes
 
-        # Encoder ------------------------------------------------------
+        # Encoder
         self.fc1 = nn.Linear(num_inputs, num_hidden)
-        self.beta_1 = nn.Parameter(torch.tensor(float(beta)))
-        self.alpha_1 = nn.Parameter(torch.tensor(float(alpha)))
         self.lif1 = snn.Synaptic(
-            beta=self.beta_1,
-            alpha=self.alpha_1,
-            init_hidden=False,
-            reset_mechanism="zero",
-            learn_alpha=True,
-            learn_beta=True,
+            alpha=math.exp(-enc_dt_ms / tau_syn_ms),
+            beta=math.exp(-enc_dt_ms / tau_mem_ms),
+            learn_alpha=learn_decay, learn_beta=learn_decay,
+            reset_mechanism="zero", init_hidden=False,
         )
+        self.learn_decay = learn_decay
 
-        # Bottleneck ---------------------------------------------------
-        # One scalar current per timestep per batch element. Bias on so
-        # the cell can sit at a non-zero baseline drive.
-        self.fc_bn = nn.Linear(num_hidden, 1, bias=True)
-        self.bn_bottleneck = nn.BatchNorm1d(1)
-        # Learnable amplitude in pA. tanh-squashed below so it stays
-        # in a physiologically sane range and doesn't blow the
-        # amplifier headroom.
-        # Physiological saturation limit (pA). Fixed, not learnable —
-        # this is a safety rail for the real cell, not a free
-        # parameter. tanh-squashed in _run_encoder.
-        self.register_buffer(
-            "max_abs_pA", torch.tensor(float(max_abs_pA))
-        )
-        self.scale_pA = nn.Parameter(torch.tensor(float(init_scale_pA)))
+        # Bottleneck (pA)
+        self.fc_bn = nn.Linear(num_hidden, 1)
+        # Operating point, not learned (fc_bn's weight and bias already learn
+        # the offset and scale). Non-persistent, so a checkpoint loaded on a
+        # different cell re-centres on *that* cell's rheobase.
+        self.register_buffer("bias_pA", torch.tensor(float(bias_pA)), persistent=False)
+        self.register_buffer("gain_pA", torch.tensor(float(gain_pA)), persistent=False)
+        self.register_buffer("max_abs_pA", torch.tensor(float(max_abs_pA)))
 
-        # Head ---------------------------------------------------------
-        # 5 hand-picked summary stats of the V trace / spikes per
-        # batch element. Keeps the head tiny so the gradient path
-        # through the DAQ is short and well-conditioned. LayerNorm
-        # is critical here: V trace magnitudes depend on scale_in
-        # (real ~0.07 V, dummy ~7e-3 V), and the spike-count feature
-        # lives on a totally different scale; without normalisation
-        # the head ignores all but the dominant feature.
-        self.feat_norm = nn.LayerNorm(5)
+        # Readout
         self.head = nn.Sequential(
-            nn.Linear(5, 32),
+            nn.Linear(2 * n_bins, 32),
             nn.ReLU(),
             nn.Linear(32, num_classes),
         )
 
-    # ---------- helpers ----------
+    # ---------- pieces ----------
 
-    def encode(self, x: torch.Tensor) -> torch.Tensor:
-        """Rate-encode a flattened image batch ``(B, 784)`` to spikes
-        ``(T, B, 784)``."""
-        return spikegen.rate(x, num_steps=self.num_steps)
+    @torch.no_grad()
+    def project_(self):
+        """Keep learnable encoder decays inside (0, 0.999)."""
+        if self.learn_decay:
+            self.lif1.alpha.clamp_(0.0, 0.999)
+            self.lif1.beta.clamp_(0.0, 0.999)
 
-    def _run_encoder(self, x: torch.Tensor) -> torch.Tensor:
-        """Return the bottleneck current ``(T, B)`` in picoamps."""
-        spk_in = self.encode(x)                        # (T, B, 784)
-        T, B, _ = spk_in.shape
+    def current(self, x: torch.Tensor) -> torch.Tensor:
+        """Flattened images ``(B, 784)`` -> bottleneck current ``(T, B)`` in pA."""
+        spk_in = spikegen.rate(x, num_steps=self.T_enc)     # (T_enc, B, 784)
+        cur = self.fc1(spk_in)                              # one batched matmul
         syn, mem = self.lif1.reset_mem()
-        cur_b = []
-        for t in range(T):
-            cur1 = self.fc1(spk_in[t])
-            _spk1, syn, mem = self.lif1(cur1, syn, mem)
-            # Bottleneck: project membrane potential (continuous) to a
-            # single scalar current. Using mem (not spk1) keeps the
-            # signal differentiable in the encoder.
-            scalar = self.fc_bn(mem).squeeze(-1)        # (B,)
-            cur_b.append(scalar)
-        cur = torch.stack(cur_b, dim=0)                 # (T, B)
-        T_, B_ = cur.shape
-        cur = self.bn_bottleneck(cur.reshape(T_ * B_, 1)).reshape(T_, B_)
-        # Squash into ±max_abs_pA so the real cell never sees more
-        # current than its amplifier / biology can handle. The
-        # learnable scale_pA still controls the *slope* near zero
-        # (gain), but the asymptote is hard-bounded.
-        return self.max_abs_pA * torch.tanh(
-            cur * self.scale_pA / self.max_abs_pA
-        )
+        mems = []
+        for t in range(self.T_enc):
+            _, syn, mem = self.lif1(cur[t], syn, mem)
+            mems.append(mem)
+        z = self.fc_bn(torch.stack(mems)).squeeze(-1)       # (T_enc, B)
+        drive = self.bias_pA + self.gain_pA * z
+        I = self.max_abs_pA * torch.tanh(drive / self.max_abs_pA)
+        return I.repeat_interleave(self.ratio, dim=0)      # (T, B)
 
-    def _summarise(self, V: torch.Tensor, spikes: Optional[torch.Tensor]) -> torch.Tensor:
-        """V ``(T, B)`` -> features ``(B, 5)``."""
-        feats = [
-            V.mean(dim=0),
-            V.std(dim=0),
-            V.max(dim=0).values,
-            V.min(dim=0).values,
-        ]
-        if spikes is not None:
-            feats.append(spikes.sum(dim=0))
-        else:
-            feats.append(torch.zeros_like(feats[0]))
-        return torch.stack(feats, dim=1)                # (B, 5)
+    def features(self, out) -> torch.Tensor:
+        """``ClampOut`` with (T, B) traces -> features ``(B, 2 * n_bins)``."""
+        V, spikes, baseline = out
+        T, B = V.shape
+        K = self.n_bins
+        Tk = (T // K) * K
+        dv = (V[:Tk] - baseline.unsqueeze(0)) * 1e3 / 10.0  # 10 mV units
+        v_bins = dv.reshape(K, Tk // K, B).mean(dim=1)
+        s_bins = torch.log1p(spikes[:Tk].reshape(K, Tk // K, B).sum(dim=1))
+        return torch.cat([v_bins, s_bins], dim=0).T         # (B, 2K)
 
     # ---------- forward ----------
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.dim() == 3:                                # (B, 28, 28)
+    def forward(self, x: torch.Tensor, return_trace: bool = False):
+        if x.dim() == 3:
             x = x.view(x.shape[0], -1)
-        I = self._run_encoder(x)                        # (T, B) pA
-        # Reset the DAQ's network-time cursor for each forward so
-        # successive batches don't bake in unbounded t. Real-time
-        # pacing is driven by LAST_READ_T in the C side; this is just
-        # bookkeeping for debug prints.
-        self.daq.reset_time(0.0)
-        V = self.daq(I)                                 # (T, B) volts*sf_in
-        spikes = self.daq.last_spikes
-        feats = self._summarise(V, spikes)
-        feats = self.feat_norm(feats)
-        return self.head(feats)
+        I = self.current(x)
+        out = self.daq(I)
+        feats = self.features(out)
+        logits = self.head(feats)
+        if return_trace:
+            return logits, dict(I=I, V=out.V, spikes=out.spikes,
+                                baseline=out.baseline, feats=feats)
+        return logits
 
 
 def evaluate(model: SNN_DAQ_Classifier, loader) -> float:
-    """Top-1 accuracy of ``model`` over ``loader``; restores train mode."""
+    """Top-1 accuracy of ``model`` over ``loader``."""
+    was_training = model.training
     model.eval()
     correct = total = 0
     with torch.no_grad():
         for x, y in loader:
-            logits = model(x)
-            pred = logits.argmax(dim=1)
-            correct += (pred == y).sum().item()
+            correct += (model(x).argmax(dim=1) == y).sum().item()
             total += y.numel()
-    model.train()
+    model.train(was_training)
     return correct / max(total, 1)
 
 

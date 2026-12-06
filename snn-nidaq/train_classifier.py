@@ -1,37 +1,28 @@
 """Train the DAQ-in-the-loop MNIST classifier, offline or on the rig.
 
-Trains :class:`SNN_DAQ_Classifier` end-to-end (encoder + 1-channel
-bottleneck + post-DAQ head) on a small MNIST digit subset. The cell is a
-:class:`NiDAQClampLayer` with ``grad_mode="surrogate"``, so gradients
-pass straight through the DAQ to the encoder.
+Trains :class:`SNN_DAQ_Classifier` end to end. The cell is a
+:class:`NiDAQClampLayer`; by default (``--grad-mode twin``) gradients
+reach the encoder through a differentiable twin of the cell, while the
+forward pass is the measured cell.
 
-Two backends share this one script:
-
-* ``--backend dummy`` (default) — pure-numpy passive LIF, no NI card.
-* ``--backend real``  — the live cell via ``libni.so`` (rig host, NI card,
-  real-time kernel). Each sample is a real-time recording, so the real
-  preset is aggressively small.
-
-Each backend has its own preset defaults (see ``PRESETS``); any CLI flag
-overrides its preset value.
+* ``--backend dummy`` (default): a spiking LIF in Python, no NI card.
+* ``--backend real``: the live cell via ``libni.so``. Each sample is a
+  real-time recording, so the real preset is small.
 
 Run::
 
     cd snn-nidaq
-    python train_classifier.py                                # dummy
-    python train_classifier.py --backend real --epochs 1      # rig
-    # warm-start the rig from an offline run to save cell time:
-    python train_classifier.py --backend real \\
-        --init-from runs/<dummy_ts>_classifier.pt
-
-Wall-clock budget on the rig (rough): ``epochs * train_size * num_steps
-* dt_ms`` of real-time DAQ I/O, plus per-batch Python overhead.
+    python train_classifier.py                                  # dummy
+    python calibrate_cell.py --backend real                     # once per cell
+    python train_classifier.py --backend real --cell runs/<ts>_cell.json \\
+        --init-from runs/<dummy_ts>_best.pt                     # warm start
 
 Saves on completion (or Ctrl-C)::
 
-    runs/<timestamp>_classifier.pt    -- model state_dict
-    runs/<timestamp>_metrics.csv      -- per-epoch loss / acc
-    runs/<timestamp>_config.json      -- resolved CLI args (read by debug_plot.py)
+    runs/<ts>_classifier.pt   -- {"state_dict", "config"} from the last epoch
+    runs/<ts>_best.pt         -- the same, from the best test_acc epoch
+    runs/<ts>_metrics.csv     -- per-epoch loss / acc / wall time
+    runs/<ts>_config.json     -- resolved arguments
 """
 from __future__ import annotations
 
@@ -46,139 +37,86 @@ import time
 import torch
 import torch.nn as nn
 
-from ni_torch_layer import NiDAQClampLayer
-from classifier_model import SNN_DAQ_Classifier, evaluate, make_mnist_subset
-
-
-# Per-backend defaults. The dummy's passive cell needs a lower proxy-spike
-# threshold to actually cross; the real rig uses the standard -30 mV.
-PRESETS = {
-    "dummy": dict(epochs=15, num_steps=5000, n_per_class=200,
-                  n_per_class_test=50, batch_size=16, lr=5e-4,
-                  init_scale_pA=150.0, vthresh_mV=-55.0, grad_clip=1.0),
-    "real": dict(epochs=30, num_steps=1000, n_per_class=20,
-                 n_per_class_test=10, batch_size=1, lr=3e-4,
-                 init_scale_pA=100.0, vthresh_mV=-30.0, grad_clip=None),
-}
+import common
+from classifier_model import evaluate, make_mnist_subset
 
 
 def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--backend", choices=tuple(PRESETS), default="dummy")
-    # None -> filled from PRESETS[backend].
-    p.add_argument("--epochs", type=int, default=None)
-    p.add_argument("--batch-size", type=int, default=None,
-                   help="Mini-batch size (serialised through the cell).")
-    p.add_argument("--num-steps", type=int, default=None,
-                   help="Time steps per sample (dt=0.1 ms). 5000 = 500 ms.")
-    p.add_argument("--n-per-class", type=int, default=None)
-    p.add_argument("--n-per-class-test", type=int, default=None)
-    p.add_argument("--lr", type=float, default=None)
-    p.add_argument("--init-scale-pA", type=float, default=None)
-    p.add_argument("--vthresh-mV", type=float, default=None,
-                   help="Proxy-spike threshold. Presets: -55 (dummy), -30 (real).")
-    p.add_argument("--grad-clip", type=float, default=None,
+    common.add_rig_args(p)
+    common.add_model_args(p)
+    g = p.add_argument_group("training (None -> PRESETS[backend])")
+    g.add_argument("--epochs", type=int, default=None)
+    g.add_argument("--batch-size", type=int, default=None)
+    g.add_argument("--n-per-class", type=int, default=None)
+    g.add_argument("--n-per-class-test", type=int, default=None)
+    g.add_argument("--lr", type=float, default=None)
+    g.add_argument("--grad-clip", type=float, default=None,
                    help="Clip grad norm. Preset: 1.0 (dummy), off (real).")
-    p.add_argument("--vreset-mV", type=float, default=-70.0)
-    p.add_argument("--num-hidden", type=int, default=64)
-    p.add_argument("--digits", type=int, nargs="+", default=[0, 1, 7])
-    p.add_argument("--seed", type=int, default=0,
+    g.add_argument("--i-penalty", type=float, default=None,
+                   help="Weight of mean(((I - bias_pA) / 100 pA)^2) in the loss, to "
+                        "pull the drive off the +-max_abs_pA rails. Default 0 (off). "
+                        "0.01 barely changes the solution; >=0.02 cost ~30 points "
+                        "of accuracy on the dummy.")
+    g.add_argument("--seed", type=int, default=0,
                    help="Seed for torch + data subset. -1 = random each run.")
-    p.add_argument("--init-from", type=str, default=None,
-                   help="Load a state_dict (e.g. runs/<ts>_classifier.pt).")
-    p.add_argument("--no-train", action="store_true",
+    g.add_argument("--init-from", type=str, default=None,
+                   help="Warm-start from a checkpoint (model shape comes from it).")
+    g.add_argument("--no-train", action="store_true",
                    help="Skip training; evaluate only (useful with --init-from).")
-    p.add_argument("--out-dir", type=str, default="runs")
-    p.add_argument("--ai-chan", type=str, default="Dev1/ai0")
-    p.add_argument("--ao-chan", type=str, default="Dev1/ao0")
-    args = p.parse_args()
-    for k, v in PRESETS[args.backend].items():
-        if getattr(args, k) is None:
-            setattr(args, k, v)
-    return args
-
-
-def save_checkpoint(out_dir: str, ts: str, model: nn.Module,
-                    metrics: list[dict], config: dict) -> list[str]:
-    os.makedirs(out_dir, exist_ok=True)
-    pt_path = os.path.join(out_dir, f"{ts}_classifier.pt")
-    csv_path = os.path.join(out_dir, f"{ts}_metrics.csv")
-    cfg_path = os.path.join(out_dir, f"{ts}_config.json")
-    torch.save(model.state_dict(), pt_path)
-    with open(cfg_path, "w") as f:
-        json.dump(config, f, indent=2)
-    paths = [pt_path, cfg_path]
-    if metrics:
-        with open(csv_path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(metrics[0].keys()))
-            writer.writeheader()
-            writer.writerows(metrics)
-        paths.append(csv_path)
-    return paths
+    g.add_argument("--out-dir", type=str, default="runs")
+    return p.parse_args()
 
 
 def main():
     args = parse_args()
+    init_state, init_cfg = (common.load_checkpoint(args.init_from)
+                            if args.init_from else (None, {}))
+    common.resolve(args, common.model_config(init_cfg), common.PRESETS[args.backend])
+    cell = common.load_cell(args.cell)
+    common.apply_cell(args, cell)
+
     if args.seed < 0:
-        args.seed = torch.seed()
-    else:
-        torch.manual_seed(args.seed)
+        args.seed = torch.seed() % (2 ** 31)
+    torch.manual_seed(args.seed)
     print(f"[seed] {args.seed}")
 
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    here = os.path.dirname(os.path.abspath(__file__))
-    out_dir = args.out_dir if os.path.isabs(args.out_dir) \
-        else os.path.join(here, args.out_dir)
+    out_dir = common.out_dir(args.out_dir)
 
-    # ---- data ----
     train_loader, test_loader, digits = make_mnist_subset(
-        digits=tuple(args.digits),
-        n_per_class_train=args.n_per_class,
-        n_per_class_test=args.n_per_class_test,
-        batch_size=args.batch_size,
-        seed=args.seed,
-    )
-    print(f"[data] train={len(train_loader.dataset)}  "
-          f"test={len(test_loader.dataset)}  classes={digits}")
+        digits=tuple(args.digits), n_per_class_train=args.n_per_class,
+        n_per_class_test=args.n_per_class_test, batch_size=args.batch_size,
+        seed=args.seed)
+    n_train, n_test = len(train_loader.dataset), len(test_loader.dataset)
+    print(f"[data] train={n_train}  test={n_test}  classes={digits}")
 
-    # Wall-clock budget estimate (DAQ time only, ignoring Python overhead).
-    daq_secs = (args.epochs
-                * len(train_loader.dataset)
-                * args.num_steps * 0.0001)
-    runtime_budget = max(daq_secs * 1.5, 2.0)
-    print(f"[budget] estimated DAQ time: {daq_secs:.1f} s "
-          f"(runtime arg: {runtime_budget:.1f} s)")
+    epochs = 0 if args.no_train else args.epochs
+    daq_secs = common.daq_seconds((epochs + 1) * (n_train + n_test),
+                                  args.num_steps, args.settle_ms)
+    print(f"[budget] cell time <= {daq_secs:.0f} s "
+          f"({args.num_steps * common.DT_MS:.0f} ms stim + {args.settle_ms:.0f} ms settle "
+          f"per sample)")
+    print(f"[cell] {cell['source']}: R={cell['R_MOhm']:.0f} MOhm  tau={cell['tau_ms']:.1f} ms  "
+          f"rheobase={cell['rheobase_pA']:.0f} pA  spike_thresh={args.spike_thresh_mV:.0f} mV")
 
-    # ---- DAQ ----
-    clamp = NiDAQClampLayer(
-        dt_ms=0.1,
-        proxy_spike=True,
-        vthresh_mV=args.vthresh_mV,
-        vreset_mV=args.vreset_mV,
-        grad_mode="surrogate",
-        use_dummy=args.backend == "dummy",
-        runtime=runtime_budget,
-        ai_chan=args.ai_chan,
-        ao_chan=args.ao_chan,
-    )
-    print(f"[daq] backend={clamp.backend_name}")
+    clamp = common.build_clamp(args, cell, runtime_s=daq_secs * 1.5)
+    print(f"[daq] backend={clamp.backend_name}  grad_mode={clamp.grad_mode}")
 
+    config = {k: v for k, v in vars(args).items()}
     metrics: list[dict] = []
+    best_acc = -1.0
+    best_path = os.path.join(out_dir, f"{ts}_best.pt")
+    model = None
     try:
-        # ---- model ----
-        model = SNN_DAQ_Classifier(
-            daq=clamp,
-            num_classes=len(digits),
-            num_steps=args.num_steps,
-            num_hidden=args.num_hidden,
-            init_scale_pA=args.init_scale_pA,
-        )
-        if args.init_from:
-            sd = torch.load(args.init_from, map_location="cpu")
-            missing, unexpected = model.load_state_dict(sd, strict=False)
-            print(f"[init] loaded {args.init_from}  "
-                  f"missing={len(missing)} unexpected={len(unexpected)}")
+        model = common.build_model(args, clamp)
+        if init_state is not None:
+            missing, unexpected = model.load_state_dict(init_state, strict=False)
+            print(f"[init] {args.init_from}  missing={len(missing)} unexpected={len(unexpected)}")
+            if missing or unexpected:
+                print("[init] WARNING: checkpoint does not match this architecture; "
+                      "unmatched weights stay at their initial values.")
 
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
         loss_fn = nn.CrossEntropyLoss()
@@ -186,47 +124,62 @@ def main():
         if args.no_train:
             test_acc = evaluate(model, test_loader)
             print(f"[eval-only] test_acc={test_acc:.3f}")
-            metrics.append(dict(epoch=0, loss=float("nan"),
-                                train_acc=float("nan"), test_acc=test_acc,
-                                wall_s=0.0))
-        else:
-            for epoch in range(args.epochs):
-                t0 = time.time()
-                running_loss = 0.0
-                n_batches = 0
-                for x, y in train_loader:
-                    opt.zero_grad()
-                    logits = model(x)
-                    loss = loss_fn(logits, y)
-                    loss.backward()
-                    if args.grad_clip is not None:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    opt.step()
-                    running_loss += loss.item()
-                    n_batches += 1
-                train_acc = evaluate(model, train_loader)
-                test_acc = evaluate(model, test_loader)
-                wall = time.time() - t0
-                avg_loss = running_loss / max(n_batches, 1)
-                print(
-                    f"epoch {epoch+1:2d}/{args.epochs}  "
-                    f"loss={avg_loss:.4f}  "
-                    f"train_acc={train_acc:.3f}  test_acc={test_acc:.3f}  "
-                    f"({wall:.1f}s)"
-                )
-                metrics.append(dict(epoch=epoch + 1, loss=avg_loss,
-                                    train_acc=train_acc, test_acc=test_acc,
-                                    wall_s=wall))
+            metrics.append(dict(epoch=0, loss=float("nan"), train_acc=float("nan"),
+                                test_acc=test_acc, wall_s=0.0))
+
+        for epoch in range(epochs):
+            t0 = time.time()
+            running_loss = correct = seen = 0.0
+            for x, y in train_loader:
+                opt.zero_grad()
+                logits, tr = model(x, return_trace=True)
+                loss = loss_fn(logits, y)
+                if args.i_penalty:
+                    dev = (tr["I"] - model.bias_pA) / 100.0
+                    loss = loss + args.i_penalty * dev.pow(2).mean()
+                loss.backward()
+                if args.grad_clip is not None:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                opt.step()
+                model.project_()
+                running_loss += loss.item() * y.numel()
+                correct += (logits.argmax(1) == y).sum().item()
+                seen += y.numel()
+            # Train acc is accumulated over the epoch's own passes, so the
+            # training set is not run through the cell a second time.
+            train_acc = correct / seen
+            test_acc = evaluate(model, test_loader)
+            wall = time.time() - t0
+            avg_loss = running_loss / seen
+            print(f"epoch {epoch+1:2d}/{epochs}  loss={avg_loss:.4f}  "
+                  f"train_acc={train_acc:.3f}  test_acc={test_acc:.3f}  "
+                  f"({wall:.1f}s)")
+            metrics.append(dict(epoch=epoch + 1, loss=avg_loss, train_acc=train_acc,
+                                test_acc=test_acc, wall_s=wall))
+            if test_acc > best_acc:
+                best_acc = test_acc
+                common.save_checkpoint(best_path, model, config)
+                print(f"[best] epoch {epoch+1} test_acc={test_acc:.3f} -> {best_path}")
     except KeyboardInterrupt:
         print("\n[interrupt] saving partial checkpoint...", file=sys.stderr)
     finally:
-        # Always release the DAQ task handles, even on Ctrl-C / exception.
         try:
-            for path in save_checkpoint(out_dir, ts, model, metrics, vars(args)):
-                print(f"[save] {path}")
-        except NameError:
-            pass    # model never got built
-        clamp.close()
+            if model is not None:
+                os.makedirs(out_dir, exist_ok=True)
+                pt_path = os.path.join(out_dir, f"{ts}_classifier.pt")
+                common.save_checkpoint(pt_path, model, config)
+                with open(os.path.join(out_dir, f"{ts}_config.json"), "w") as f:
+                    json.dump(config, f, indent=2)
+                print(f"[save] {pt_path}")
+                if metrics:
+                    csv_path = os.path.join(out_dir, f"{ts}_metrics.csv")
+                    with open(csv_path, "w", newline="") as f:
+                        w = csv.DictWriter(f, fieldnames=list(metrics[0].keys()))
+                        w.writeheader()
+                        w.writerows(metrics)
+                    print(f"[save] {csv_path}")
+        finally:
+            clamp.close()
 
     print("done.")
 

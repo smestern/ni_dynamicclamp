@@ -147,9 +147,17 @@ def turn_on_proxy_spike(vthresh_mV=-30.0, vreset_mV=-70.0):
     )
 
 
+# The C ``step_clamp`` takes current in amps (Brian2 hands C++ SI base
+# units) and writes ``I * 1e9 * SF_OUT`` volts. This wrapper's public API
+# is pA (matching ni_torch_dummy), so convert at the FFI boundary. Passing
+# pA straight through puts the AO write ~1e12x out of range; DAQmx rejects
+# it silently in non-DEBUG builds and the cell sees no current.
+_PA_TO_A = 1e-12
+
+
 def step_clamp(t_s, I_pA):
-    """Single-step entry point. Returns membrane voltage in V * SF_IN."""
-    return _lib_or_load().ni_step_clamp(float(t_s), float(I_pA))
+    """Single-step entry point. ``I_pA`` in pA. Returns membrane V (volts)."""
+    return _lib_or_load().ni_step_clamp(float(t_s), float(I_pA) * _PA_TO_A)
 
 
 def run_step_loop(I, dt_ms, t0=0.0, return_spikes=False):
@@ -179,9 +187,10 @@ def run_step_loop(I, dt_ms, t0=0.0, return_spikes=False):
     if not _initialised:
         raise NiTorchError("init_ni() must be called before run_step_loop().")
 
-    I = np.ascontiguousarray(I, dtype=np.float64)
+    I = np.asarray(I, dtype=np.float64)
     if I.ndim != 1:
         raise ValueError(f"I must be 1-D, got shape {I.shape}")
+    I = np.ascontiguousarray(I * _PA_TO_A)   # pA -> A for the C side
     n = I.shape[0]
 
     V = np.empty(n, dtype=np.float64)

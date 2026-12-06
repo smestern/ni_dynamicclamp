@@ -19,7 +19,6 @@ import os
 import sys
 
 import matplotlib.pyplot as plt
-import numpy as np
 import torch
 import torch.nn as nn
 
@@ -84,17 +83,12 @@ def make_real_neuron(daq_layer):
                 # Real DAQ via NiDAQClampLayer. Convert the (units-free)
                 # network signal to pA the same way lif_model does
                 # internally (input * 1000) and feed it through the clamp.
-                # Spikes are taken from libni's proxy-spike flag if
-                # enabled, else zeros.
+                # Spikes are onsets detected on the raw V trace.
                 I_pA = (series.detach().cpu() * 1000.0).to(torch.float32)
                 with torch.no_grad():
-                    v_volts = daq_layer(I_pA).cpu().numpy()
-                resp = v_volts * 1000.0  # V -> mV (parity with lif_model)
-                spikes = (
-                    daq_layer.last_spikes.cpu().numpy()
-                    if daq_layer.last_spikes is not None
-                    else np.zeros_like(resp)
-                )
+                    out = daq_layer(I_pA)
+                resp = out.V.cpu().numpy() * 1000.0  # V -> mV (parity with lif_model)
+                spikes = out.spikes.cpu().numpy()
             out_mem.append(torch.as_tensor(resp, dtype=torch.float32, device=device))
             spk_.append(torch.as_tensor(spikes, dtype=torch.float32, device=device))
 

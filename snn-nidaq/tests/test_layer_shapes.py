@@ -1,14 +1,13 @@
-"""Shape / contract tests for ``NiDAQClampLayer``.
+"""Contract tests for ``NiDAQClampLayer`` on the dummy backend.
 
-All tests force ``use_dummy=True`` so they run anywhere without an NI
-card. The dummy backend mirrors the ctypes API of ``ni_torch`` so any
-shape regression caught here applies to the real-DAQ build too.
+Every test forces ``use_dummy=True`` so the suite runs without an NI card.
+The dummy implements the same ctypes-facing API as ``ni_torch``, so shape
+and protocol regressions caught here apply to the real backend too.
 """
 import os
 import sys
 import warnings
 
-import numpy as np
 import pytest
 import torch
 
@@ -17,86 +16,120 @@ _SNN = os.path.abspath(os.path.join(_HERE, os.pardir))
 if _SNN not in sys.path:
     sys.path.insert(0, _SNN)
 
-from ni_torch_layer import NiDAQClampLayer  # noqa: E402
+from ni_torch_layer import ClampOut, NiDAQClampLayer  # noqa: E402
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
 @pytest.fixture
-def fresh_layer():
-    """Yield a fresh dummy-backed layer and guarantee teardown.
+def make_layer():
+    """Factory that builds dummy layers and always closes them."""
+    made = []
 
-    ``proxy_spike=True`` so ``last_spikes`` is populated for the shape
-    contract tests.
-    """
-    warnings.filterwarnings("ignore", category=RuntimeWarning)
-    layer = NiDAQClampLayer(
-        dt_ms=0.1, grad_mode="detach", use_dummy=True, proxy_spike=True,
-    )
-    try:
-        yield layer
-    finally:
+    def _make(**kw):
+        kw.setdefault("use_dummy", True)
+        layer = NiDAQClampLayer(dt_ms=0.1, **kw)
+        made.append(layer)
+        return layer
+
+    yield _make
+    for layer in made:
         layer.close()
+    if made:
+        made[0].backend.reset_cell()
 
 
-def test_1d_input_shape_contract(fresh_layer):
-    I = torch.linspace(-20.0, 20.0, 100)
-    V = fresh_layer(I)
-    assert V.shape == (100,)
-    assert torch.isfinite(V).all()
-    assert fresh_layer.last_spikes.shape == (100,)
+def test_1d_shape_contract(make_layer):
+    out = make_layer()(torch.linspace(-20.0, 20.0, 100))
+    assert isinstance(out, ClampOut)
+    assert out.V.shape == (100,) and out.spikes.shape == (100,)
+    assert out.baseline.shape == ()
+    assert torch.isfinite(out.V).all()
 
 
-def test_2d_input_shape_contract(fresh_layer):
-    I = torch.zeros(50, 4)
-    V = fresh_layer(I)
-    assert V.shape == (50, 4)
-    assert fresh_layer.last_spikes.shape == (50, 4)
+def test_2d_shape_contract(make_layer):
+    out = make_layer()(torch.zeros(50, 4))
+    assert out.V.shape == (50, 4) and out.spikes.shape == (50, 4)
+    assert out.baseline.shape == (4,)
 
 
-def test_detach_grad_mode_blocks_grad(fresh_layer):
+def test_settle_removed_and_baseline_at_rest(make_layer):
+    layer = make_layer(settle_ms=20.0)
+    out = layer(torch.zeros(30, 2))
+    assert out.V.shape == (30, 2)               # settle samples are not returned
+    EL = layer.backend.get_cell()["EL"]
+    assert torch.allclose(out.baseline, torch.full((2,), EL, dtype=out.baseline.dtype),
+                          atol=1e-4)
+
+
+def test_raw_v_not_masked_by_latch(make_layer):
+    """A strong step gives real spikes; V is never pinned to a reset value."""
+    layer = make_layer()
+    out = layer(torch.full((2000,), 300.0))
+    vpeak = layer.backend.get_cell()["vpeak"]
+    n_spk = int(out.spikes.sum())
+    assert n_spk > 5
+    # every detected onset is a dummy spike step, and vice versa
+    assert n_spk == int((out.V >= vpeak - 1e-9).sum())
+    assert set(out.spikes.unique().tolist()) <= {0.0, 1.0}
+
+
+def test_ao_left_at_zero_after_forward(make_layer):
+    layer = make_layer()
+    layer(torch.full((100, 3), 150.0))
+    assert layer.backend.last_current_pA() == 0.0
+
+
+def test_steps_per_call(make_layer):
+    layer = make_layer(settle_ms=10.0)
+    # 100 settle steps per trial plus a 10-step (1 ms) zero tail
+    assert layer.steps_per_call(T=50, B=3) == 3 * (100 + 50) + 10
+
+
+def test_detach_grad_mode_blocks_grad(make_layer):
     I = torch.full((32,), 10.0, requires_grad=True)
-    V = fresh_layer(I)
-    V.sum().backward()
-    assert I.grad is None
+    out = make_layer(grad_mode="detach")(I)
+    assert not out.V.requires_grad and not out.spikes.requires_grad
 
 
-def test_surrogate_grad_mode_passes_through():
-    warnings.filterwarnings("ignore", category=RuntimeWarning)
-    layer = NiDAQClampLayer(
-        dt_ms=0.1, grad_mode="surrogate", use_dummy=True,
-    )
-    try:
-        I = torch.full((32,), 10.0, requires_grad=True)
-        V = layer(I)
-        V.sum().backward()
-        assert I.grad is not None
-        # straight-through estimator: grad of sum wrt I_i is 1.
-        assert torch.allclose(I.grad, torch.ones_like(I))
-    finally:
-        layer.close()
+def test_surrogate_grad_mode_is_identity(make_layer):
+    I = torch.full((32,), 10.0, requires_grad=True)
+    make_layer(grad_mode="surrogate")(I).V.sum().backward()
+    assert torch.allclose(I.grad, torch.ones_like(I))
 
 
-def test_singleton_enforcement():
-    warnings.filterwarnings("ignore", category=RuntimeWarning)
-    a = NiDAQClampLayer(dt_ms=0.1, use_dummy=True)
-    try:
-        with pytest.raises(RuntimeError, match="already active"):
-            NiDAQClampLayer(dt_ms=0.1, use_dummy=True)
-    finally:
-        a.close()
+def test_twin_forward_is_measured_and_grads_positive(make_layer):
+    layer = make_layer(grad_mode="twin")
+    I = torch.full((2000, 2), 250.0, requires_grad=True)
+    out = layer(I)
+    # forward values are the measured ones: binary spikes, real spike peaks
+    assert set(out.spikes.detach().unique().tolist()) <= {0.0, 1.0}
+    assert out.V.max().item() == pytest.approx(layer.backend.get_cell()["vpeak"])
+    out.V.mean().backward(retain_graph=True)
+    assert (I.grad > 0).all()
+    I.grad = None
+    out.spikes.sum().backward()
+    assert (I.grad > 0).all()
 
 
-def test_time_cursor_advances(fresh_layer):
-    t0 = fresh_layer._t_cursor
-    _ = fresh_layer(torch.zeros(100))
-    expected = t0 + 100 * (0.1 / 1000.0)
-    assert fresh_layer._t_cursor == pytest.approx(expected, rel=1e-9)
+def test_no_grad_skips_twin(make_layer):
+    layer = make_layer(grad_mode="twin")
+    I = torch.full((20,), 10.0, requires_grad=True)
+    with torch.no_grad():
+        out = layer(I)
+    assert not out.V.requires_grad
 
 
-def test_reset_time_zeros_cursor(fresh_layer):
-    _ = fresh_layer(torch.zeros(10))
-    fresh_layer.reset_time(0.0)
-    assert fresh_layer._t_cursor == 0.0
+def test_invalid_grad_mode():
+    with pytest.raises(ValueError, match="grad_mode"):
+        NiDAQClampLayer(dt_ms=0.1, use_dummy=True, grad_mode="bogus")
 
 
-def test_backend_name_is_dummy(fresh_layer):
-    assert "dummy" in fresh_layer.backend_name.lower()
+def test_singleton_enforcement(make_layer):
+    make_layer()
+    with pytest.raises(RuntimeError, match="already active"):
+        NiDAQClampLayer(dt_ms=0.1, use_dummy=True)
+
+
+def test_backend_name_is_dummy(make_layer):
+    assert "dummy" in make_layer().backend_name.lower()
