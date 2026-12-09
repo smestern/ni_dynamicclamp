@@ -22,6 +22,10 @@ Design notes (each one fixes a failure seen in earlier versions):
   an integrator and I(t) turned into an unbounded time ramp.
 * The encoder runs at a coarser dt than the DAQ; the cell low-pass
   filters the current anyway, and it is 10x cheaper.
+* Train with :meth:`SNN_DAQ_Classifier.rail_loss` on the pre-tanh drive.
+  Without it, classes get pushed deep into the tanh rail, where
+  tanh' ~ 1e-3 cuts the gradient to the encoder; classes that share a
+  rail then cannot be pulled apart (7 and 9 merged on 5 digits).
 """
 from __future__ import annotations
 
@@ -194,8 +198,8 @@ class SNN_DAQ_Classifier(nn.Module):
             self.lif1.alpha.clamp_(0.0, 0.999)
             self.lif1.beta.clamp_(0.0, 0.999)
 
-    def current(self, x: torch.Tensor) -> torch.Tensor:
-        """Flattened images ``(B, 784)`` -> bottleneck current ``(T, B)`` in pA."""
+    def drive(self, x: torch.Tensor) -> torch.Tensor:
+        """Flattened images ``(B, 784)`` -> pre-rail drive ``(T_enc, B)`` in pA."""
         spk_in = spikegen.rate(x, num_steps=self.T_enc)     # (T_enc, B, 784)
         cur = self.fc1(spk_in)                              # one batched matmul
         syn, mem = self.lif1.reset_mem()
@@ -204,9 +208,27 @@ class SNN_DAQ_Classifier(nn.Module):
             _, syn, mem = self.lif1(cur[t], syn, mem)
             mems.append(mem)
         z = self.fc_bn(torch.stack(mems)).squeeze(-1)       # (T_enc, B)
-        drive = self.bias_pA + self.gain_pA * z
+        return self.bias_pA + self.gain_pA * z
+
+    def squash(self, drive: torch.Tensor) -> torch.Tensor:
+        """Drive ``(T_enc, B)`` -> current ``(T, B)`` in pA: tanh rail, then
+        zero-order hold up to the DAQ step."""
         I = self.max_abs_pA * torch.tanh(drive / self.max_abs_pA)
-        return I.repeat_interleave(self.ratio, dim=0)      # (T, B)
+        return I.repeat_interleave(self.ratio, dim=0)
+
+    def current(self, x: torch.Tensor) -> torch.Tensor:
+        """Flattened images ``(B, 784)`` -> bottleneck current ``(T, B)`` in pA."""
+        return self.squash(self.drive(x))
+
+    def rail_loss(self, drive: torch.Tensor) -> torch.Tensor:
+        """``mean(relu(|drive| / max_abs_pA - 1)^2)``.
+
+        Zero while the drive stays inside the tanh knee (``|I| <= 0.76 *
+        max_abs_pA``), so the full range is still usable; it only grows
+        once the drive goes past the point where the rail kills the
+        gradient.
+        """
+        return (drive.abs() / self.max_abs_pA - 1).clamp_min(0).pow(2).mean()
 
     def features(self, out) -> torch.Tensor:
         """``ClampOut`` with (T, B) traces -> features ``(B, 2 * n_bins)``."""
@@ -224,13 +246,14 @@ class SNN_DAQ_Classifier(nn.Module):
     def forward(self, x: torch.Tensor, return_trace: bool = False):
         if x.dim() == 3:
             x = x.view(x.shape[0], -1)
-        I = self.current(x)
+        drive = self.drive(x)
+        I = self.squash(drive)
         out = self.daq(I)
         feats = self.features(out)
         logits = self.head(feats)
         if return_trace:
             return logits, dict(I=I, V=out.V, spikes=out.spikes,
-                                baseline=out.baseline, feats=feats)
+                                baseline=out.baseline, feats=feats, drive=drive)
         return logits
 
 

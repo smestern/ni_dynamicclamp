@@ -28,7 +28,7 @@ PRESETS = {
     "dummy": dict(epochs=10, num_steps=1000, n_per_class=200, n_per_class_test=50,
                   batch_size=16, lr=1e-3, grad_clip=1.0),
     "real": dict(epochs=30, num_steps=1000, n_per_class=20, n_per_class_test=10,
-                 batch_size=1, lr=3e-4, grad_clip=None),
+                 batch_size=1, lr=3e-4, grad_clip=None, max_cell_min=30.0),
 }
 
 # Fallbacks for everything not in a preset. Model-shape keys also come
@@ -39,6 +39,7 @@ DEFAULTS = dict(
     grad_mode="twin", settle_ms=50.0, spike_thresh_mV=None,
     scalefactor_in=0.1, scalefactor_out=1 / 0.5,
     ai_chan="Dev1/ai0", ao_chan="Dev1/ao0", num_steps=1000, i_penalty=0.0,
+    rail_penalty=1.0, max_cell_min=0.0,
 )
 MODEL_KEYS = ("num_hidden", "digits", "enc_dt_ms", "n_bins", "num_steps",
               "max_abs_pA", "learn_decay")
@@ -162,6 +163,12 @@ def build_model(args, clamp):
 def daq_seconds(n_trials: int, num_steps: int, settle_ms: float) -> float:
     """Cell time for ``n_trials`` samples, settle windows included."""
     return n_trials * (num_steps * DT_MS + settle_ms) / 1000.0
+
+
+# Wall-clock / cell-time ratio at batch size 1: the encoder forward and the
+# backward pass add ~21 ms per 150 ms sample (measured on the dummy, where
+# the cell itself costs ~0.25 ms). The cell sits at 0 pA during that time.
+WALL_PER_CELL_S = 1.15
 
 
 # ---------------------------------------------------------------------------

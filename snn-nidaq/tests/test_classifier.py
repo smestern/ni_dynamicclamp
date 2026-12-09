@@ -43,6 +43,7 @@ def test_forward_shapes_and_trace(clamp):
     assert tr["I"].shape == (200, 5) and tr["V"].shape == (200, 5)
     assert tr["spikes"].shape == (200, 5) and tr["baseline"].shape == (5,)
     assert tr["feats"].shape == (5, 8)
+    assert tr["drive"].shape == (20, 5)          # encoder resolution (1 ms)
 
 
 def test_end_to_end_grad_reaches_encoder(clamp):
@@ -58,6 +59,18 @@ def test_current_is_bounded_and_piecewise_constant(clamp):
     assert I.abs().max() <= 100.0
     # zero-order hold: each encoder step repeats over ratio=10 DAQ steps
     assert torch.equal(I[0:10], I[0:1].expand(10, -1))
+
+
+def test_rail_loss_zero_inside_knee_and_pulls_back_outside(clamp):
+    model = _model(clamp, max_abs_pA=100.0)
+    inside = torch.tensor([[-100.0, 0.0, 99.0]])
+    assert model.rail_loss(inside).item() == 0.0
+    d = torch.tensor([[-300.0, 50.0, 250.0]], requires_grad=True)
+    loss = model.rail_loss(d)
+    assert loss.item() == pytest.approx((2.0 ** 2 + 0 + 1.5 ** 2) / 3)
+    loss.backward()
+    # gradient descent moves out-of-rail drive back towards zero, leaves the rest
+    assert d.grad[0, 0] < 0 and d.grad[0, 1] == 0 and d.grad[0, 2] > 0
 
 
 def test_encoder_decays_stay_below_one(clamp):

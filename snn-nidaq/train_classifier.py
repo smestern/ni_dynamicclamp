@@ -7,7 +7,8 @@ forward pass is the measured cell.
 
 * ``--backend dummy`` (default): a spiking LIF in Python, no NI card.
 * ``--backend real``: the live cell via ``libni.so``. Each sample is a
-  real-time recording, so the real preset is small.
+  real-time recording, so the real preset is small (~8 min), and
+  ``--max-cell-min`` (30 by default) caps how long the cell is in the loop.
 
 Run::
 
@@ -41,6 +42,10 @@ import common
 from classifier_model import evaluate, make_mnist_subset
 
 
+class _CellBudgetExceeded(Exception):
+    """Raised inside the training loop when ``--max-cell-min`` is used up."""
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -54,11 +59,22 @@ def parse_args():
     g.add_argument("--lr", type=float, default=None)
     g.add_argument("--grad-clip", type=float, default=None,
                    help="Clip grad norm. Preset: 1.0 (dummy), off (real).")
+    g.add_argument("--rail-penalty", type=float, default=None,
+                   help="Weight of model.rail_loss(drive), which keeps the pre-tanh "
+                        "drive out of the flat part of the +-max_abs_pA rail. "
+                        "Default 1.0; 0 = off. On the dummy (350 pA rail) it took "
+                        "5 digits from 78%% to 86%% and 10 digits from 59%% to 64%%.")
     g.add_argument("--i-penalty", type=float, default=None,
                    help="Weight of mean(((I - bias_pA) / 100 pA)^2) in the loss, to "
                         "pull the drive off the +-max_abs_pA rails. Default 0 (off). "
                         "0.01 barely changes the solution; >=0.02 cost ~30 points "
                         "of accuracy on the dummy.")
+    g.add_argument("--max-cell-min", type=float, default=None,
+                   help="Hard cap, in wall-clock minutes, on the time the cell is in "
+                        "the loop (from DAQ start; includes test passes and the 0 pA "
+                        "gaps while Python computes). Training stops before an epoch "
+                        "that would pass it, or mid-epoch as a backstop; checkpoints "
+                        "are still saved. Preset: 30 (real), 0 = off (dummy).")
     g.add_argument("--seed", type=int, default=0,
                    help="Seed for torch + data subset. -1 = random each run.")
     g.add_argument("--init-from", type=str, default=None,
@@ -98,10 +114,21 @@ def main():
     print(f"[budget] cell time <= {daq_secs:.0f} s "
           f"({args.num_steps * common.DT_MS:.0f} ms stim + {args.settle_ms:.0f} ms settle "
           f"per sample)")
+    cap_s = (args.max_cell_min or 0.0) * 60.0
+    est_epoch_s = common.WALL_PER_CELL_S * common.daq_seconds(
+        n_train + n_test, args.num_steps, args.settle_ms)
+    if cap_s:
+        est_total = epochs * est_epoch_s
+        print(f"[budget] cap {args.max_cell_min:g} min with the cell in the loop; "
+              f"plan ~{est_total / 60:.1f} min ({epochs} epochs x ~{est_epoch_s:.1f} s)")
+        if est_total > cap_s:
+            print(f"[budget] WARNING: only ~{int(cap_s // est_epoch_s)} of {epochs} epochs "
+                  f"fit; training will stop at the cap.")
     print(f"[cell] {cell['source']}: R={cell['R_MOhm']:.0f} MOhm  tau={cell['tau_ms']:.1f} ms  "
           f"rheobase={cell['rheobase_pA']:.0f} pA  spike_thresh={args.spike_thresh_mV:.0f} mV")
 
     clamp = common.build_clamp(args, cell, runtime_s=daq_secs * 1.5)
+    t_start = time.time()                       # the cell is in the loop from here
     print(f"[daq] backend={clamp.backend_name}  grad_mode={clamp.grad_mode}")
 
     config = {k: v for k, v in vars(args).items()}
@@ -125,15 +152,27 @@ def main():
             test_acc = evaluate(model, test_loader)
             print(f"[eval-only] test_acc={test_acc:.3f}")
             metrics.append(dict(epoch=0, loss=float("nan"), train_acc=float("nan"),
-                                test_acc=test_acc, wall_s=0.0))
+                                test_acc=test_acc, wall_s=0.0,
+                                elapsed_s=time.time() - t_start))
 
+        last_epoch_s = est_epoch_s
         for epoch in range(epochs):
             t0 = time.time()
+            if cap_s and (t0 - t_start) + last_epoch_s > cap_s:
+                print(f"[budget] stopping before epoch {epoch+1}: "
+                      f"{(t0 - t_start) / 60:.1f} min used, next epoch ~{last_epoch_s:.0f} s "
+                      f"would pass the {args.max_cell_min:g} min cap")
+                break
             running_loss = correct = seen = 0.0
             for x, y in train_loader:
+                if cap_s and time.time() - t_start > cap_s:
+                    raise _CellBudgetExceeded
                 opt.zero_grad()
                 logits, tr = model(x, return_trace=True)
-                loss = loss_fn(logits, y)
+                ce = loss_fn(logits, y)
+                loss = ce
+                if args.rail_penalty:
+                    loss = loss + args.rail_penalty * model.rail_loss(tr["drive"])
                 if args.i_penalty:
                     dev = (tr["I"] - model.bias_pA) / 100.0
                     loss = loss + args.i_penalty * dev.pow(2).mean()
@@ -142,7 +181,7 @@ def main():
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 opt.step()
                 model.project_()
-                running_loss += loss.item() * y.numel()
+                running_loss += ce.item() * y.numel()   # report CE only
                 correct += (logits.argmax(1) == y).sum().item()
                 seen += y.numel()
             # Train acc is accumulated over the epoch's own passes, so the
@@ -150,16 +189,22 @@ def main():
             train_acc = correct / seen
             test_acc = evaluate(model, test_loader)
             wall = time.time() - t0
+            last_epoch_s = wall
+            elapsed = time.time() - t_start
             avg_loss = running_loss / seen
+            used = (f", {elapsed / 60:.1f}/{args.max_cell_min:g} min" if cap_s else "")
             print(f"epoch {epoch+1:2d}/{epochs}  loss={avg_loss:.4f}  "
                   f"train_acc={train_acc:.3f}  test_acc={test_acc:.3f}  "
-                  f"({wall:.1f}s)")
+                  f"({wall:.1f}s{used})")
             metrics.append(dict(epoch=epoch + 1, loss=avg_loss, train_acc=train_acc,
-                                test_acc=test_acc, wall_s=wall))
+                                test_acc=test_acc, wall_s=wall, elapsed_s=elapsed))
             if test_acc > best_acc:
                 best_acc = test_acc
                 common.save_checkpoint(best_path, model, config)
                 print(f"[best] epoch {epoch+1} test_acc={test_acc:.3f} -> {best_path}")
+    except _CellBudgetExceeded:
+        print(f"[budget] {args.max_cell_min:g} min cap hit mid-epoch; "
+              f"saving partial checkpoint...", file=sys.stderr)
     except KeyboardInterrupt:
         print("\n[interrupt] saving partial checkpoint...", file=sys.stderr)
     finally:
