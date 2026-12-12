@@ -133,3 +133,18 @@ def test_singleton_enforcement(make_layer):
 
 def test_backend_name_is_dummy(make_layer):
     assert "dummy" in make_layer().backend_name.lower()
+
+
+def test_twin_spike_gradient_survives_far_below_rheobase():
+    """Silent classes must still get spike gradient (spikes-only readout)."""
+    from cell_twin import CellTwin
+    twin = CellTwin(0.1, soft_pA=10.0)                     # rheobase 133 pA, narrowest tested
+    I = torch.full((500, 2), -70.0, requires_grad=True)    # ~200 pA below rheobase
+    _, r = twin(I, torch.full((2,), -0.07))
+    r.sum().backward()
+    g_far = I.grad.abs().mean().item()
+    I2 = torch.full((500, 2), 300.0, requires_grad=True)
+    _, r2 = twin(I2, torch.full((2,), -0.07))
+    r2.sum().backward()
+    assert g_far > 1e-4 * I2.grad.abs().mean().item()      # softplus gave ~2e-9
+    assert (r >= 0).all()

@@ -6,8 +6,9 @@
       -> Linear(H, 1) -> bias_pA + gain_pA * z -> max_abs_pA * tanh(. / max_abs_pA)
       -> zero-order hold up to the DAQ dt                (T = num_steps, e.g. 1000 x 0.1 ms)
       -> NiDAQClampLayer (real or dummy cell)            -> raw V, spike onsets, baseline
-      -> K time bins: mean(V - baseline)/10 mV, log1p(spike count)
-      -> Linear(2K, 32) -> ReLU -> Linear(32, C)
+      -> K time bins of log1p(spike count)               (readout="spikes", default)
+         [+ mean(V - baseline)/10 mV per bin              (readout="both")]
+      -> Linear(K or 2K, 32) -> ReLU -> Linear(32, C)
 
 Design notes (each one fixes a failure seen in earlier versions):
 
@@ -22,6 +23,11 @@ Design notes (each one fixes a failure seen in earlier versions):
   an integrator and I(t) turned into an unbounded time ramp.
 * The encoder runs at a coarser dt than the DAQ; the cell low-pass
   filters the current anyway, and it is 10x cheaper.
+* The default readout sees only the cell's **spikes**, as a neuron in a
+  network would. With the membrane potential in the readout too
+  (``readout="both"``, the pre-2026-12-11 behaviour), 3 digits stayed at
+  100% through a dying, non-spiking cell: subthreshold DC levels alone
+  carry the classes.
 * Train with :meth:`SNN_DAQ_Classifier.rail_loss` on the pre-tanh drive.
   Without it, classes get pushed deep into the tanh rail, where
   tanh' ~ 1e-3 cuts the gradient to the encoder; classes that share a
@@ -31,7 +37,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -101,6 +107,9 @@ def make_mnist_subset(
 # Model
 # ---------------------------------------------------------------------------
 
+READOUTS = ("spikes", "both", "voltage")
+
+
 class SNN_DAQ_Classifier(nn.Module):
     """Encoder SNN -> 1-channel current bottleneck -> cell -> binned readout.
 
@@ -115,13 +124,22 @@ class SNN_DAQ_Classifier(nn.Module):
         Encoder time step. Must be an integer multiple of ``daq.dt_ms``
         that divides ``num_steps``.
     n_bins : int
-        Number of time bins in the readout (2 features per bin).
+        Number of time bins in the readout.
+    readout : {"spikes", "both", "voltage"}
+        Per-bin features: spike counts only (default), spike counts and mean
+        V above baseline, or V only (an ablation).
     bias_pA, gain_pA : float
         Bottleneck operating point: ``I = bias_pA + gain_pA * z`` before the
         tanh limit. Fixed and not saved in the state_dict. Set the bias to
         the cell's rheobase so classes can land on either side of it.
     max_abs_pA : float
-        Hard tanh limit on the current, a safety rail for the cell. Fixed.
+        Hard tanh limit on the current, a safety rail for the cell. Fixed and
+        not saved in the state_dict (the run config records it).
+    neg_abs_pA : float, optional
+        Separate (smaller) limit for hyperpolarizing current. A silent class
+        needs only a little negative current, while the spiking classes need
+        the full positive range; on a high-R cell a symmetric rail slams the
+        membrane far down. Default: ``max_abs_pA`` (symmetric).
     tau_syn_ms, tau_mem_ms : float
         Encoder synaptic and membrane time constants.
     learn_decay : bool
@@ -145,6 +163,8 @@ class SNN_DAQ_Classifier(nn.Module):
         tau_syn_ms: float = 5.0,
         tau_mem_ms: float = 10.0,
         learn_decay: bool = False,
+        readout: str = "spikes",
+        neg_abs_pA: Optional[float] = None,
     ):
         super().__init__()
         self.daq = daq
@@ -158,6 +178,9 @@ class SNN_DAQ_Classifier(nn.Module):
                              f"enc_dt_ms/dt_ms={self.ratio}")
         if n_bins < 1 or n_bins > num_steps:
             raise ValueError(f"n_bins={n_bins} must be in [1, num_steps]")
+        if readout not in READOUTS:
+            raise ValueError(f"readout={readout!r} must be one of {READOUTS}")
+        self.readout = readout
         self.num_steps = num_steps
         self.T_enc = num_steps // self.ratio
         self.n_bins = n_bins
@@ -180,11 +203,16 @@ class SNN_DAQ_Classifier(nn.Module):
         # different cell re-centres on *that* cell's rheobase.
         self.register_buffer("bias_pA", torch.tensor(float(bias_pA)), persistent=False)
         self.register_buffer("gain_pA", torch.tensor(float(gain_pA)), persistent=False)
-        self.register_buffer("max_abs_pA", torch.tensor(float(max_abs_pA)))
+        # Not persistent: a checkpoint must never override the rail passed in
+        # (--max-abs-pA beats the checkpoint's config; see common.load_checkpoint).
+        self.register_buffer("max_abs_pA", torch.tensor(float(max_abs_pA)), persistent=False)
+        self.register_buffer("neg_abs_pA", torch.tensor(float(
+            max_abs_pA if neg_abs_pA is None else neg_abs_pA)), persistent=False)
 
         # Readout
+        n_feat = n_bins * (2 if readout == "both" else 1)
         self.head = nn.Sequential(
-            nn.Linear(2 * n_bins, 32),
+            nn.Linear(n_feat, 32),
             nn.ReLU(),
             nn.Linear(32, num_classes),
         )
@@ -213,7 +241,8 @@ class SNN_DAQ_Classifier(nn.Module):
     def squash(self, drive: torch.Tensor) -> torch.Tensor:
         """Drive ``(T_enc, B)`` -> current ``(T, B)`` in pA: tanh rail, then
         zero-order hold up to the DAQ step."""
-        I = self.max_abs_pA * torch.tanh(drive / self.max_abs_pA)
+        hi, lo = self.max_abs_pA, self.neg_abs_pA
+        I = torch.where(drive >= 0, hi * torch.tanh(drive / hi), lo * torch.tanh(drive / lo))
         return I.repeat_interleave(self.ratio, dim=0)
 
     def current(self, x: torch.Tensor) -> torch.Tensor:
@@ -231,15 +260,19 @@ class SNN_DAQ_Classifier(nn.Module):
         return (drive.abs() / self.max_abs_pA - 1).clamp_min(0).pow(2).mean()
 
     def features(self, out) -> torch.Tensor:
-        """``ClampOut`` with (T, B) traces -> features ``(B, 2 * n_bins)``."""
+        """``ClampOut`` with (T, B) traces -> features ``(B, K)`` (``(B, 2K)``
+        for ``readout="both"``: V bins first, then spike bins)."""
         V, spikes, baseline = out
         T, B = V.shape
         K = self.n_bins
         Tk = (T // K) * K
-        dv = (V[:Tk] - baseline.unsqueeze(0)) * 1e3 / 10.0  # 10 mV units
-        v_bins = dv.reshape(K, Tk // K, B).mean(dim=1)
-        s_bins = torch.log1p(spikes[:Tk].reshape(K, Tk // K, B).sum(dim=1))
-        return torch.cat([v_bins, s_bins], dim=0).T         # (B, 2K)
+        parts = []
+        if self.readout in ("voltage", "both"):
+            dv = (V[:Tk] - baseline.unsqueeze(0)) * 1e3 / 10.0  # 10 mV units
+            parts.append(dv.reshape(K, Tk // K, B).mean(dim=1))
+        if self.readout in ("spikes", "both"):
+            parts.append(torch.log1p(spikes[:Tk].reshape(K, Tk // K, B).sum(dim=1)))
+        return torch.cat(parts, dim=0).T
 
     # ---------- forward ----------
 
@@ -257,17 +290,27 @@ class SNN_DAQ_Classifier(nn.Module):
         return logits
 
 
-def evaluate(model: SNN_DAQ_Classifier, loader) -> float:
-    """Top-1 accuracy of ``model`` over ``loader``."""
+def evaluate(model: SNN_DAQ_Classifier, loader, record=None) -> float:
+    """Top-1 accuracy of ``model`` over ``loader``.
+
+    ``record(x, y, logits, trace)``, if given, is called for every batch with
+    the forward trace (e.g. :meth:`common.TraceRecorder.hook`).
+    """
     was_training = model.training
     model.eval()
     correct = total = 0
     with torch.no_grad():
         for x, y in loader:
-            correct += (model(x).argmax(dim=1) == y).sum().item()
+            if record is None:
+                logits = model(x)
+            else:
+                logits, tr = model(x, return_trace=True)
+                record(x, y, logits, tr)
+            correct += (logits.argmax(dim=1) == y).sum().item()
             total += y.numel()
     model.train(was_training)
     return correct / max(total, 1)
 
 
-__all__ = ["DEFAULT_MNIST_ROOT", "make_mnist_subset", "SNN_DAQ_Classifier", "evaluate"]
+__all__ = ["DEFAULT_MNIST_ROOT", "make_mnist_subset", "SNN_DAQ_Classifier", "evaluate",
+           "READOUTS"]

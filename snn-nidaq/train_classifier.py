@@ -24,6 +24,7 @@ Saves on completion (or Ctrl-C)::
     runs/<ts>_best.pt         -- the same, from the best test_acc epoch
     runs/<ts>_metrics.csv     -- per-epoch loss / acc / wall time
     runs/<ts>_config.json     -- resolved arguments
+    runs/<ts>_traces.npz      -- raw V, I, spikes of every trial (common.TraceRecorder)
 """
 from __future__ import annotations
 
@@ -75,6 +76,9 @@ def parse_args():
                         "gaps while Python computes). Training stops before an epoch "
                         "that would pass it, or mid-epoch as a backstop; checkpoints "
                         "are still saved. Preset: 30 (real), 0 = off (dummy).")
+    g.add_argument("--save-traces", action=argparse.BooleanOptionalAction, default=True,
+                   help="Save raw V / I / spikes of every trial to <ts>_traces.npz "
+                        "(default on; ~9 KB per 100 ms trial).")
     g.add_argument("--seed", type=int, default=0,
                    help="Seed for torch + data subset. -1 = random each run.")
     g.add_argument("--init-from", type=str, default=None,
@@ -87,11 +91,13 @@ def parse_args():
 
 def main():
     args = parse_args()
+    explicit = common.explicit_op(args)
     init_state, init_cfg = (common.load_checkpoint(args.init_from)
                             if args.init_from else (None, {}))
     common.resolve(args, common.model_config(init_cfg), common.PRESETS[args.backend])
     cell = common.load_cell(args.cell)
     common.apply_cell(args, cell)
+    k = common.scale_operating_point(args, cell, init_cfg, explicit)
 
     if args.seed < 0:
         args.seed = torch.seed() % (2 ** 31)
@@ -126,9 +132,16 @@ def main():
                   f"fit; training will stop at the cap.")
     print(f"[cell] {cell['source']}: R={cell['R_MOhm']:.0f} MOhm  tau={cell['tau_ms']:.1f} ms  "
           f"rheobase={cell['rheobase_pA']:.0f} pA  spike_thresh={args.spike_thresh_mV:.0f} mV")
+    print(f"[drive] bias={args.bias_pA:.1f} pA  gain={args.gain_pA:.1f} pA  "
+          f"rail=+{args.max_abs_pA:.0f}/-{(args.neg_abs_pA or args.max_abs_pA):.0f} pA  "
+          + (f"(scaled x{k:.3g} = {common.trained_R_MOhm(init_cfg):.0f} / "
+             f"{cell['R_MOhm']:.0f} MOhm" if args.scale_to_cell else "(not scaled")
+          + (f"; given on CLI: {', '.join(sorted(explicit))}" if explicit else "")
+          + f")  readout={args.readout}")
 
     clamp = common.build_clamp(args, cell, runtime_s=daq_secs * 1.5)
     t_start = time.time()                       # the cell is in the loop from here
+    rec = common.TraceRecorder(t_start) if args.save_traces else None
     print(f"[daq] backend={clamp.backend_name}  grad_mode={clamp.grad_mode}")
 
     config = {k: v for k, v in vars(args).items()}
@@ -149,7 +162,8 @@ def main():
         loss_fn = nn.CrossEntropyLoss()
 
         if args.no_train:
-            test_acc = evaluate(model, test_loader)
+            hook = rec.hook(0, "test") if rec is not None else None
+            test_acc = evaluate(model, test_loader, record=hook)
             print(f"[eval-only] test_acc={test_acc:.3f}")
             metrics.append(dict(epoch=0, loss=float("nan"), train_acc=float("nan"),
                                 test_acc=test_acc, wall_s=0.0,
@@ -169,6 +183,8 @@ def main():
                     raise _CellBudgetExceeded
                 opt.zero_grad()
                 logits, tr = model(x, return_trace=True)
+                if rec is not None:
+                    rec.add(epoch + 1, "train", x, y, logits, tr)
                 ce = loss_fn(logits, y)
                 loss = ce
                 if args.rail_penalty:
@@ -187,7 +203,8 @@ def main():
             # Train acc is accumulated over the epoch's own passes, so the
             # training set is not run through the cell a second time.
             train_acc = correct / seen
-            test_acc = evaluate(model, test_loader)
+            hook = rec.hook(epoch + 1, "test") if rec is not None else None
+            test_acc = evaluate(model, test_loader, record=hook)
             wall = time.time() - t0
             last_epoch_s = wall
             elapsed = time.time() - t_start
@@ -223,6 +240,14 @@ def main():
                         w.writeheader()
                         w.writerows(metrics)
                     print(f"[save] {csv_path}")
+            if rec is not None and len(rec):
+                try:
+                    tr_path = rec.save(os.path.join(out_dir, f"{ts}_traces.npz"),
+                                       dt_ms=common.DT_MS, digits=list(digits),
+                                       config=json.dumps(config))
+                    print(f"[save] {tr_path}  ({len(rec)} trials)")
+                except Exception as e:   # never lose the checkpoint over this
+                    print(f"[save] WARNING: traces not saved: {e!r}", file=sys.stderr)
         finally:
             clamp.close()
 

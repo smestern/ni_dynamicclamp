@@ -94,8 +94,15 @@ Settings resolve as: CLI flag, then the checkpoint's config (for model shape), t
 - `<ts>_best.pt`: the same, from the epoch with the best test accuracy. **Use this one for `--init-from`.**
 - `<ts>_metrics.csv`: loss, accuracy and wall time per epoch
 - `<ts>_config.json`: the resolved arguments
+- `<ts>_traces.npz`: raw data from every trial the cell saw, both training and test passes, one row per trial (on by default; `--no-save-traces` turns it off). Arrays: `V_mV`, `I_pA` and `spikes`, each `(N, T)`; then `baseline_mV`, `label`, `pred`, `epoch` (0 = the eval-only pass), `split` (0 = train, 1 = test), and `t_s` (seconds since the DAQ started); then `image` `(N, 784)`, plus `dt_ms`, `digits` and `config`. A 100 ms trial is about 9 KB before compression. The file is written at the end of the run, on Ctrl-C, or when the time cap stops training, but not if the process is killed outright.
 
-`calibrate_cell.py` writes `<ts>_cell.json` and `<ts>_cell.png`.
+`calibrate_cell.py` writes `<ts>_cell.json`, `<ts>_cell.png`, and `<ts>_cell_traces.npz` (`V_mV`, `spikes`, `baseline_mV`, `amps_pA`, one row per step).
+
+```python
+d = np.load("runs/<ts>_traces.npz")
+test = d["split"] == 1
+v = d["V_mV"][test & (d["epoch"] == d["epoch"].max())]   # last epoch's test trials
+```
 
 Files are saved even when you stop a run with Ctrl-C. `runs/` is **gitignored**. Checkpoints from before 2026-12-06 (LayerNorm/BatchNorm architecture) do not load into the current model.
 
@@ -105,6 +112,7 @@ Files are saved even when you stop a run with Ctrl-C. `runs/` is **gitignored**.
 - **Rig time adds up.** Each sample costs `num_steps × 0.1 ms + settle_ms` of cell time (150 ms by default). At batch size 1, compute adds about 21 ms per sample, during which the cell sits at 0 pA. The rig preset (3 digits, 60 train + 30 test samples, 30 epochs) comes to about 15.5 s per epoch, or roughly 8 min in total. The script prints the plan as `[budget]`.
 - **`--max-cell-min` (30 on the real backend, off on the dummy) caps the wall-clock time the cell is in the loop**, counted from the start of the DAQ. Training stops before any epoch that would pass the cap, or mid-epoch as a backstop, and the checkpoints are still saved. Calibration and dry runs are separate commands, so leave a few minutes of the cell's lifetime for them.
 - **`max_abs_pA` (500 pA) is a safety limit for the cell.** It is a fixed tanh limit, not a learnable parameter. Tighten it with `--max-abs-pA` for delicate cells (350 pA matches 500 pA on 3 digits).
+- **Scale the current to the cell's input resistance.** Dummy-trained weights assume the dummy's 150 MΩ. On a real cell, pass `--gain-pA` and `--max-abs-pA` multiplied by `150 / R_MOhm` from the calibration. The voltage swings then match what the head was trained on, and the cell gets no more current than it needs. On a 618 MΩ cell, the unscaled 350 pA model drove the membrane passively toward −230 mV; `--gain-pA 12 --max-abs-pA 85` keeps it near −105 mV, as on the dummy. Before 2026-12-11, `max_abs_pA` was stored in the checkpoint weights and silently overrode `--max-abs-pA` on warm-starts. That is fixed, and old checkpoints load fine.
 - **`--rail-penalty` (default 1.0) keeps the drive off the rail.** Without it, the encoder pushes whole classes deep into the tanh limit, where tanh' ≈ 0.001 and the encoder stops getting gradient, so classes stuck on the same rail never separate. On 5 digits, 7 and 9 merged and accuracy plateaued at 78%; with the penalty it reached 86%, and 10 digits went from 59% to 64%. The penalty is zero while `|I| ≤ 0.76 × max_abs_pA`, so it also lowers the current the cell sees. λ=5 did worse than 1. Set it to 0 to get the old behaviour.
 - `--i-penalty` (an L2 penalty on drive away from the operating point, default off) is a blunter tool: ≥0.02 cut 3-digit accuracy to ~65%.
 - **`scalefactor_in` / `scalefactor_out` are set by the wiring** (amplifier gain), not by code style. See [AGENTS.md](../AGENTS.md).

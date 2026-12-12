@@ -39,10 +39,14 @@ def parse_args():
 
 def main():
     args = parse_args()
+    explicit = common.explicit_op(args)
     state, cfg = (common.load_checkpoint(args.init_from) if args.init_from else (None, {}))
     common.resolve(args, common.model_config(cfg))
     cell = common.load_cell(args.cell)
     common.apply_cell(args, cell)
+    k = common.scale_operating_point(args, cell, cfg, explicit)
+    print(f"[drive] bias={args.bias_pA:.1f} gain={args.gain_pA:.1f} rail=+-{args.max_abs_pA:.0f} pA "
+          f"(scale x{k:.3g})  readout={args.readout}")
     torch.manual_seed(args.seed)
 
     import matplotlib

@@ -14,8 +14,16 @@ Model (everything in pA, per batch column):
 
     I_f(t)   = exponential low-pass of I with time constant tau  (unit DC gain)
     V_twin   = baseline + R * I_f                                (passive RC)
-    rate(Hz) = fI_slope * s * softplus((I_f - rheobase) / s)     (soft f-I curve)
+    rate(Hz) = fI_slope * s * softrect((I_f - rheobase) / s)     (soft f-I curve)
     r_twin   = rate * dt                                         (expected spikes / step)
+
+``softrect(x) = (x + sqrt(x^2 + 1)) / 2`` is a smooth rectifier like
+softplus, but its slope below rheobase decays as ``1 / (4 x^2)`` rather
+than ``exp(x)``. With a spikes-only readout the spike rate is the only
+gradient path, and a class driven 200 pA below rheobase got a softplus
+slope of ~2e-9 (s = 10 pA): silent classes could never be pulled apart
+(3 digits stuck at 2 of 3 classes). With softrect and s = 30 pA it is ~6e-3. Only the backward
+pass uses the twin; the forward pass is always the measured cell.
 
 Parameters are fixed buffers, set from a calibration JSON (see
 ``calibrate_cell.py``) or the defaults, which match ``ni_torch_dummy``.
@@ -29,13 +37,15 @@ from typing import Mapping, Optional
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 # Defaults match the ni_torch_dummy LIF (R=150 MOhm, tau=20 ms,
 # rheobase=(vth-EL)/R=133 pA; f-I slope measured with calibrate_cell.py).
+# soft_pA is the surrogate width of the spike gradient, not a measured
+# property: 30 pA let spikes-only readouts separate silent classes (5 digits:
+# 40% at 10 pA -> 58% at 30, 64% at 60; 3 digits break out by epoch 6).
 DEFAULT_TWIN = dict(R_MOhm=150.0, tau_ms=20.0, rheobase_pA=133.0,
-                    fI_slope_Hz_per_pA=0.4, soft_pA=10.0)
+                    fI_slope_Hz_per_pA=0.4, soft_pA=30.0)
 
 
 class CellTwin(nn.Module):
@@ -93,8 +103,14 @@ class CellTwin(nn.Module):
         I_f = self.filter(I)
         V = baseline_V.unsqueeze(0) + I_f * (p["R_MOhm"] * 1e-6)   # MOhm * pA = uV
         s = p["soft_pA"]
-        rate = p["fI_slope_Hz_per_pA"] * s * F.softplus((I_f - p["rheobase_pA"]) / s)
+        rate = p["fI_slope_Hz_per_pA"] * s * softrect((I_f - p["rheobase_pA"]) / s)
         return V, rate * (self.dt_ms * 1e-3)
 
 
-__all__ = ["CellTwin", "DEFAULT_TWIN"]
+def softrect(x: torch.Tensor) -> torch.Tensor:
+    """Smooth rectifier ``(x + sqrt(x^2 + 1)) / 2`` with algebraic (not
+    exponential) tails, so the slope below threshold never vanishes."""
+    return 0.5 * (x + torch.sqrt(x * x + 1.0))
+
+
+__all__ = ["CellTwin", "DEFAULT_TWIN", "softrect"]

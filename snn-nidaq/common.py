@@ -10,8 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
+from collections import defaultdict
 from typing import Optional
 
+import numpy as np
 import torch
 
 from cell_twin import CellTwin, DEFAULT_TWIN
@@ -39,10 +42,15 @@ DEFAULTS = dict(
     grad_mode="twin", settle_ms=50.0, spike_thresh_mV=None,
     scalefactor_in=0.1, scalefactor_out=1 / 0.5,
     ai_chan="Dev1/ai0", ao_chan="Dev1/ao0", num_steps=1000, i_penalty=0.0,
-    rail_penalty=1.0, max_cell_min=0.0,
+    rail_penalty=1.0, max_cell_min=0.0, readout="spikes", neg_abs_pA=None,
 )
 MODEL_KEYS = ("num_hidden", "digits", "enc_dt_ms", "n_bins", "num_steps",
-              "max_abs_pA", "learn_decay")
+              "max_abs_pA", "learn_decay", "readout", "gain_pA", "neg_abs_pA")
+
+# Input resistance the default operating point (gain_pA, max_abs_pA) is
+# meant for: the dummy LIF. See scale_operating_point().
+REF_R_MOHM = float(DEFAULT_TWIN["R_MOhm"])
+OP_KEYS = ("gain_pA", "max_abs_pA", "neg_abs_pA")
 
 
 # ---------------------------------------------------------------------------
@@ -57,6 +65,11 @@ def add_rig_args(p: argparse.ArgumentParser):
                         "default bias and spike threshold).")
     g.add_argument("--spike-thresh-mV", type=float, default=None,
                    help="Spike onset threshold on raw V. Default: cell JSON, else -20.")
+    g.add_argument("--scale-to-cell", action=argparse.BooleanOptionalAction, default=True,
+                   help="Scale --gain-pA and --max-abs-pA by R_trained / R_cell, so a "
+                        "warm-started model gives the cell the voltage swings it was "
+                        "trained on (a 618 MOhm cell gets 0.24x the dummy's current). "
+                        "Values given on the command line are never scaled. Default on.")
     g.add_argument("--settle-ms", type=float, default=None,
                    help="0 pA before each trial so the cell returns to rest (default 50).")
     g.add_argument("--ai-chan", type=str, default=None)
@@ -79,11 +92,22 @@ def add_model_args(p: argparse.ArgumentParser):
     g.add_argument("--n-bins", type=int, default=None,
                    help="Readout time bins (default 10).")
     g.add_argument("--gain-pA", type=float, default=None,
-                   help="Bottleneck gain, pA per unit of the encoder output (default 50).")
+                   help="Bottleneck gain, pA per unit of the encoder output. Default: the "
+                        "checkpoint's, else 50, scaled to the cell (--scale-to-cell). A "
+                        "value given here is used as is.")
     g.add_argument("--bias-pA", type=float, default=None,
                    help="Bottleneck offset (operating point). Default: the cell's rheobase.")
     g.add_argument("--max-abs-pA", type=float, default=None,
-                   help="Hard tanh limit on the current (safety rail, default 500).")
+                   help="Hard tanh limit on the current (safety rail). Default: the "
+                        "checkpoint's, else 500, scaled to the cell (--scale-to-cell). A "
+                        "value given here is used as is.")
+    g.add_argument("--neg-abs-pA", type=float, default=None,
+                   help="Separate limit for hyperpolarizing current (default: same as "
+                        "--max-abs-pA). Keeps a high-R cell from being slammed down while "
+                        "the spiking classes keep the full positive range.")
+    g.add_argument("--readout", choices=("spikes", "both", "voltage"), default=None,
+                   help="Readout features per time bin: spike counts only (default), "
+                        "plus mean V (the pre-2026-12-11 model), or V only.")
     g.add_argument("--learn-decay", action="store_true", default=None,
                    help="Learn encoder decays (projected below 1).")
     g.add_argument("--grad-mode", choices=("twin", "surrogate", "detach"), default=None,
@@ -112,6 +136,40 @@ def load_cell(path: Optional[str]) -> dict:
             cell.update({k: v for k, v in json.load(f).items() if v is not None})
         cell["source"] = path
     return cell
+
+
+def explicit_op(args: argparse.Namespace) -> set:
+    """Operating-point keys given on the command line. Call before :func:`resolve`."""
+    return {k for k in OP_KEYS if getattr(args, k, None) is not None}
+
+
+def trained_R_MOhm(config: Optional[dict]) -> float:
+    """Input resistance of the cell a checkpoint's gain/rail were used on."""
+    config = config or {}
+    if config.get("cell_R_MOhm"):
+        return float(config["cell_R_MOhm"])
+    # Older runs recorded only the calibration path (dummy runs: the dummy LIF).
+    if config.get("backend") == "real" and config.get("cell") and os.path.exists(config["cell"]):
+        return float(load_cell(config["cell"])["R_MOhm"])
+    return REF_R_MOHM
+
+
+def scale_operating_point(args: argparse.Namespace, cell: dict, ckpt_config: Optional[dict],
+                          explicit: set) -> float:
+    """Scale ``gain_pA`` / ``max_abs_pA`` from the checkpoint's cell to this one.
+
+    The factor is ``R_trained / R_cell``, so the cell sees the same voltage
+    swings the weights were trained on. Keys in ``explicit`` (given on the
+    command line) are left alone. Records ``args.cell_R_MOhm`` so the next
+    warm-start knows what these values were used on. Returns the factor.
+    """
+    R_cell = float(cell["R_MOhm"])
+    k = trained_R_MOhm(ckpt_config) / R_cell if getattr(args, "scale_to_cell", True) else 1.0
+    for key in OP_KEYS:
+        if key not in explicit and getattr(args, key, None) is not None:
+            setattr(args, key, float(getattr(args, key)) * k)
+    args.cell_R_MOhm = R_cell
+    return k
 
 
 def apply_cell(args: argparse.Namespace, cell: dict) -> argparse.Namespace:
@@ -157,6 +215,8 @@ def build_model(args, clamp):
         gain_pA=args.gain_pA,
         max_abs_pA=args.max_abs_pA,
         learn_decay=bool(args.learn_decay),
+        readout=args.readout,
+        neg_abs_pA=getattr(args, "neg_abs_pA", None),
     )
 
 
@@ -189,15 +249,24 @@ def load_checkpoint(path: str):
     """
     obj = torch.load(path, map_location="cpu")
     if isinstance(obj, dict) and "state_dict" in obj:
-        return obj["state_dict"], dict(obj.get("config") or {})
-    config = {}
-    for suffix in ("_classifier.pt", "_best.pt"):
-        if path.endswith(suffix):
-            cfg_path = path[:-len(suffix)] + "_config.json"
-            if os.path.exists(cfg_path):
-                with open(cfg_path) as f:
-                    config = json.load(f)
-    return obj, config
+        state, config = dict(obj["state_dict"]), dict(obj.get("config") or {})
+    else:
+        state, config = dict(obj), {}
+        for suffix in ("_classifier.pt", "_best.pt"):
+            if path.endswith(suffix):
+                cfg_path = path[:-len(suffix)] + "_config.json"
+                if os.path.exists(cfg_path):
+                    with open(cfg_path) as f:
+                        config = json.load(f)
+    # Checkpoints before 2026-12-11 stored the rail as a buffer, so loading
+    # them silently overrode --max-abs-pA. Move it into the config, where
+    # the CLI wins.
+    legacy_rail = state.pop("max_abs_pA", None)
+    if legacy_rail is not None and "max_abs_pA" not in config:
+        config["max_abs_pA"] = float(legacy_rail)
+    # Checkpoints before 2026-12-11 read out V and spikes.
+    config.setdefault("readout", "both")
+    return state, config
 
 
 def model_config(config: dict) -> dict:
@@ -207,3 +276,65 @@ def model_config(config: dict) -> dict:
 
 def out_dir(path: str) -> str:
     return path if os.path.isabs(path) else os.path.join(HERE, path)
+
+
+# ---------------------------------------------------------------------------
+# Raw trace recording
+# ---------------------------------------------------------------------------
+
+class TraceRecorder:
+    """Keeps every trial the cell sees (train and test passes) for later analysis.
+
+    :meth:`save` writes one ``.npz`` with one row per trial:
+
+    ==============  ===========  ==============================================
+    ``V_mV``        (N, T) f32   raw membrane V over the stimulus window
+    ``I_pA``        (N, T) f32   commanded current
+    ``spikes``      (N, T) u8    detected spike onsets
+    ``baseline_mV`` (N,)   f32   pre-trial rest (last 10 ms of the settle window)
+    ``label``       (N,)   i16   class index; the digit is ``digits[label]``
+    ``pred``        (N,)   i16   model prediction for that pass
+    ``epoch``       (N,)   i16   0 = eval-only pass before training
+    ``split``       (N,)   u8    0 = train pass, 1 = test pass
+    ``t_s``         (N,)   f32   seconds since the DAQ started (cell-health drift)
+    ``image``       (N, 784) u8  the input image, 0..255
+    ==============  ===========  ==============================================
+
+    plus scalars or metadata passed to :meth:`save` (``dt_ms``, ``digits``,
+    ``config`` as JSON). A 100 ms trial is about 9 KB uncompressed.
+    """
+
+    def __init__(self, t0: Optional[float] = None):
+        self.t0 = time.time() if t0 is None else t0
+        self.rows = defaultdict(list)
+
+    def add(self, epoch: int, split: str, x, y, logits, tr: dict):
+        B = int(y.numel())
+        r = self.rows
+        r["V_mV"].append((tr["V"].detach().reshape(-1, B).T * 1e3).float().cpu().numpy())
+        r["I_pA"].append(tr["I"].detach().reshape(-1, B).T.float().cpu().numpy())
+        r["spikes"].append(tr["spikes"].detach().reshape(-1, B).T.cpu().numpy().astype(np.uint8))
+        r["baseline_mV"].append((tr["baseline"].detach().reshape(B) * 1e3).float().cpu().numpy())
+        r["label"].append(y.detach().reshape(B).cpu().numpy().astype(np.int16))
+        r["pred"].append(logits.detach().argmax(1).cpu().numpy().astype(np.int16))
+        r["epoch"].append(np.full(B, epoch, np.int16))
+        r["split"].append(np.full(B, 1 if split == "test" else 0, np.uint8))
+        r["t_s"].append(np.full(B, time.time() - self.t0, np.float32))
+        img = (x.detach().reshape(B, -1).clamp(0, 1) * 255).round().to(torch.uint8)
+        r["image"].append(img.cpu().numpy())
+
+    def hook(self, epoch: int, split: str):
+        """A ``record(x, y, logits, tr)`` callback for :func:`classifier_model.evaluate`."""
+        return lambda x, y, logits, tr: self.add(epoch, split, x, y, logits, tr)
+
+    def __len__(self) -> int:
+        return sum(len(a) for a in self.rows["label"])
+
+    def save(self, path: str, **meta) -> Optional[str]:
+        if not len(self):
+            return None
+        arrays = {k: np.concatenate(v) for k, v in self.rows.items()}
+        arrays.update({k: np.asarray(v) for k, v in meta.items()})
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        np.savez_compressed(path, **arrays)
+        return path

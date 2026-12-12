@@ -177,6 +177,10 @@ def main():
     with open(stem + ".json", "w") as f:
         json.dump(payload, f, indent=2)
     print(f"[save] {stem}.json")
+    np.savez_compressed(stem + "_traces.npz", V_mV=V_mV.T.astype(np.float32),
+                        spikes=S.T.astype(np.uint8), baseline_mV=base_mV.astype(np.float32),
+                        amps_pA=np.asarray(amps, dtype=np.float32), dt_ms=dt)
+    print(f"[save] {stem}_traces.npz  (one row per step)")
 
     if not args.no_plot:
         import matplotlib
