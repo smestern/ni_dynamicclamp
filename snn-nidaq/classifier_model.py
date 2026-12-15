@@ -26,8 +26,8 @@ Design notes (each one fixes a failure seen in earlier versions):
 * The default readout sees only the cell's **spikes**, as a neuron in a
   network would. With the membrane potential in the readout too
   (``readout="both"``, the pre-2026-12-11 behaviour), 3 digits stayed at
-  100% through a dying, non-spiking cell: subthreshold DC levels alone
-  carry the classes.
+  97-100% through a dying cell that spiked in only 9-50% of trials per
+  epoch: subthreshold DC levels alone carry the classes.
 * Train with :meth:`SNN_DAQ_Classifier.rail_loss` on the pre-tanh drive.
   Without it, classes get pushed deep into the tanh rail, where
   tanh' ~ 1e-3 cuts the gradient to the encoder; classes that share a

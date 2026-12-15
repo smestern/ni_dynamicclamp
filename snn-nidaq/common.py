@@ -27,9 +27,14 @@ DT_MS = 0.1
 DEFAULT_CELL = dict(DEFAULT_TWIN, V_rest_mV=-70.0, ap_thresh_mV=-50.0,
                     spike_detect_mV=-20.0, source="default (dummy LIF)")
 
+# The dummy is shaped like a typical rig cell (~700 MOhm; cell 2 of
+# 2026-12-11) unless --cell / --no-dummy-from-cell say otherwise.
+TYPICAL_CELL = "cells/typical_700MOhm.json"
+
 PRESETS = {
     "dummy": dict(epochs=10, num_steps=1000, n_per_class=200, n_per_class_test=50,
-                  batch_size=16, lr=1e-3, grad_clip=1.0),
+                  batch_size=16, lr=1e-3, grad_clip=1.0, cell=TYPICAL_CELL,
+                  dummy_from_cell=True),
     "real": dict(epochs=30, num_steps=1000, n_per_class=20, n_per_class_test=10,
                  batch_size=1, lr=3e-4, grad_clip=None, max_cell_min=30.0),
 }
@@ -43,12 +48,15 @@ DEFAULTS = dict(
     scalefactor_in=0.1, scalefactor_out=1 / 0.5,
     ai_chan="Dev1/ai0", ao_chan="Dev1/ao0", num_steps=1000, i_penalty=0.0,
     rail_penalty=1.0, max_cell_min=0.0, readout="spikes", neg_abs_pA=None,
+    neg_mV=25.0, dummy_from_cell=False,
+    replay=True, replay_steps=4, replay_epoch_steps=200, replay_window=3,
+    replay_batch=32, head_lr=1e-3, twin_refit=True,
 )
 MODEL_KEYS = ("num_hidden", "digits", "enc_dt_ms", "n_bins", "num_steps",
               "max_abs_pA", "learn_decay", "readout", "gain_pA", "neg_abs_pA")
 
 # Input resistance the default operating point (gain_pA, max_abs_pA) is
-# meant for: the dummy LIF. See scale_operating_point().
+# meant for: the 150 MOhm default dummy LIF. See resolve_operating_point().
 REF_R_MOHM = float(DEFAULT_TWIN["R_MOhm"])
 OP_KEYS = ("gain_pA", "max_abs_pA", "neg_abs_pA")
 
@@ -61,15 +69,20 @@ def add_rig_args(p: argparse.ArgumentParser):
     g = p.add_argument_group("rig / cell")
     g.add_argument("--backend", choices=tuple(PRESETS), default="dummy")
     g.add_argument("--cell", type=str, default=None,
-                   help="Calibration JSON from calibrate_cell.py (sets the twin, "
-                        "default bias and spike threshold).")
+                   help="Calibration JSON from calibrate_cell.py (sets the twin, the "
+                        "operating point and the spike threshold). Dummy default: "
+                        f"{TYPICAL_CELL}; 'none' = the built-in 150 MOhm LIF description.")
+    g.add_argument("--dummy-from-cell", action=argparse.BooleanOptionalAction, default=None,
+                   help="Dummy backend: shape the LIF like --cell (R, tau, rest, rheobase, "
+                        "f-I via the refractory period; no depolarization block). "
+                        "Default on for the dummy preset.")
     g.add_argument("--spike-thresh-mV", type=float, default=None,
                    help="Spike onset threshold on raw V. Default: cell JSON, else -20.")
     g.add_argument("--scale-to-cell", action=argparse.BooleanOptionalAction, default=True,
-                   help="Scale --gain-pA and --max-abs-pA by R_trained / R_cell, so a "
-                        "warm-started model gives the cell the voltage swings it was "
-                        "trained on (a 618 MOhm cell gets 0.24x the dummy's current). "
-                        "Values given on the command line are never scaled. Default on.")
+                   help="Derive the operating point from the cell (default on). Spikes "
+                        "readout: positive rail = the cell's f-I peak (rail_pA), negative "
+                        "rail = --neg-mV / R, gain unchanged. V readouts: gain and rails "
+                        "scaled by R_trained / R_cell. CLI values are never changed.")
     g.add_argument("--settle-ms", type=float, default=None,
                    help="0 pA before each trial so the cell returns to rest (default 50).")
     g.add_argument("--ai-chan", type=str, default=None)
@@ -102,9 +115,12 @@ def add_model_args(p: argparse.ArgumentParser):
                         "checkpoint's, else 500, scaled to the cell (--scale-to-cell). A "
                         "value given here is used as is.")
     g.add_argument("--neg-abs-pA", type=float, default=None,
-                   help="Separate limit for hyperpolarizing current (default: same as "
-                        "--max-abs-pA). Keeps a high-R cell from being slammed down while "
-                        "the spiking classes keep the full positive range.")
+                   help="Separate limit for hyperpolarizing current. Default (spikes "
+                        "readout): --neg-mV / R_cell; otherwise --max-abs-pA. Keeps a "
+                        "high-R cell from being slammed down.")
+    g.add_argument("--neg-mV", type=float, default=None,
+                   help="Spikes readout: size the negative rail to this many mV of "
+                        "passive hyperpolarization (default 25, about 36 pA at 700 MOhm).")
     g.add_argument("--readout", choices=("spikes", "both", "voltage"), default=None,
                    help="Readout features per time bin: spike counts only (default), "
                         "plus mean V (the pre-2026-12-11 model), or V only.")
@@ -130,17 +146,27 @@ def resolve(args: argparse.Namespace, *sources: Optional[dict]) -> argparse.Name
 # ---------------------------------------------------------------------------
 
 def load_cell(path: Optional[str]) -> dict:
+    """Calibration JSON -> cell dict (missing keys from DEFAULT_CELL).
+    ``None``, ``''`` or ``'none'`` give the built-in description. Relative
+    paths are tried from the working directory, then from this folder."""
     cell = dict(DEFAULT_CELL)
-    if path:
+    if path and path.lower() != "none":
+        if not os.path.exists(path) and not os.path.isabs(path):
+            alt = os.path.join(HERE, path)
+            path = alt if os.path.exists(alt) else path
         with open(path) as f:
             cell.update({k: v for k, v in json.load(f).items() if v is not None})
         cell["source"] = path
     return cell
 
 
+def cell_from_file(cell: dict) -> bool:
+    return cell.get("source") != DEFAULT_CELL["source"]
+
+
 def explicit_op(args: argparse.Namespace) -> set:
     """Operating-point keys given on the command line. Call before :func:`resolve`."""
-    return {k for k in OP_KEYS if getattr(args, k, None) is not None}
+    return {k for k in OP_KEYS + ("bias_pA",) if getattr(args, k, None) is not None}
 
 
 def trained_R_MOhm(config: Optional[dict]) -> float:
@@ -154,22 +180,106 @@ def trained_R_MOhm(config: Optional[dict]) -> float:
     return REF_R_MOHM
 
 
-def scale_operating_point(args: argparse.Namespace, cell: dict, ckpt_config: Optional[dict],
-                          explicit: set) -> float:
-    """Scale ``gain_pA`` / ``max_abs_pA`` from the checkpoint's cell to this one.
+def resolve_operating_point(args: argparse.Namespace, cell: dict,
+                            ckpt_config: Optional[dict], explicit: set) -> dict:
+    """Fit ``gain_pA`` / ``max_abs_pA`` / ``neg_abs_pA`` to the cell.
 
-    The factor is ``R_trained / R_cell``, so the cell sees the same voltage
-    swings the weights were trained on. Keys in ``explicit`` (given on the
-    command line) are left alone. Records ``args.cell_R_MOhm`` so the next
-    warm-start knows what these values were used on. Returns the factor.
+    Keys in ``explicit`` (given on the command line) are never changed.
+    With ``--no-scale-to-cell`` the checkpoint / default values are used as
+    they are. Otherwise:
+
+    * ``readout="spikes"``: the positive rail is the cell's f-I peak
+      (``rail_pA`` from calibrate_cell.py), so the network cannot push a
+      class into depolarization block, where more current gives fewer
+      spikes and the twin's gradient points the wrong way. The negative
+      rail is ``neg_mV / R``: a silent class needs only a little
+      hyperpolarization. The gain is not scaled; classes are coded by
+      spike count, which depends on the f-I curve, not on R. A cell JSON
+      without ``rail_pA`` (calibrated before 2026-12-12) falls back to
+      R-scaling and adds a warning.
+    * ``readout="both"/"voltage"``: everything is scaled by
+      ``R_trained / R_cell`` so the cell sees the voltage swings the
+      weights were trained on.
+
+    Records ``args.cell_R_MOhm``. Returns ``{key: source}`` for
+    :func:`format_drive`; a ``"warning"`` entry is set if the fallback was
+    taken.
     """
+    ckpt_config = ckpt_config or {}
     R_cell = float(cell["R_MOhm"])
-    k = trained_R_MOhm(ckpt_config) / R_cell if getattr(args, "scale_to_cell", True) else 1.0
-    for key in OP_KEYS:
-        if key not in explicit and getattr(args, key, None) is not None:
-            setattr(args, key, float(getattr(args, key)) * k)
     args.cell_R_MOhm = R_cell
-    return k
+    src = {}
+    for key in OP_KEYS:
+        if key in explicit:
+            src[key] = "CLI"
+        elif getattr(args, key, None) is not None:
+            src[key] = "checkpoint" if ckpt_config.get(key) is not None else "default"
+    src["bias_pA"] = "CLI" if "bias_pA" in explicit else (
+        "cell rheobase" if cell_from_file(cell) else "default rheobase")
+    if not getattr(args, "scale_to_cell", True):
+        return src
+
+    spikes = getattr(args, "readout", "spikes") == "spikes"
+    k = trained_R_MOhm(ckpt_config) / R_cell
+    to_scale = [kk for kk in OP_KEYS if kk not in explicit and getattr(args, kk, None) is not None]
+    if spikes:
+        to_scale = []
+        if "max_abs_pA" not in explicit:
+            if cell.get("rail_pA"):
+                args.max_abs_pA = float(cell["rail_pA"])
+                src["max_abs_pA"] = "cell f-I peak"
+            else:
+                to_scale.append("max_abs_pA")
+                if cell_from_file(cell):
+                    src["warning"] = (f"{cell['source']} has no rail_pA: positive rail "
+                                      f"R-scaled. Re-run calibrate_cell.py --from-traces "
+                                      f"on its _traces.npz, or pass --max-abs-pA.")
+        if "neg_abs_pA" not in explicit:
+            neg_mV = float(getattr(args, "neg_mV", None) or DEFAULTS["neg_mV"])
+            args.neg_abs_pA = neg_mV * 1000.0 / R_cell              # mV / MOhm = nA
+            src["neg_abs_pA"] = f"{neg_mV:g} mV / {R_cell:.0f} MOhm"
+    for key in to_scale:
+        setattr(args, key, float(getattr(args, key)) * k)
+        if k != 1.0:
+            src[key] = f"{src[key]} x{k:.3g} (R {trained_R_MOhm(ckpt_config):.0f}/{R_cell:.0f})"
+    if spikes and "neg_abs_pA" not in explicit and args.max_abs_pA is not None:
+        args.neg_abs_pA = min(args.neg_abs_pA, float(args.max_abs_pA))
+    return src
+
+
+def format_drive(args: argparse.Namespace, src: dict) -> str:
+    """One-line summary of the operating point and where each value came from."""
+    neg = args.neg_abs_pA if getattr(args, "neg_abs_pA", None) is not None else args.max_abs_pA
+    return (f"[drive] bias={args.bias_pA:.1f} pA ({src.get('bias_pA', '?')})  "
+            f"gain={args.gain_pA:.1f} pA ({src.get('gain_pA', '?')})  "
+            f"rail=+{args.max_abs_pA:.0f} pA ({src.get('max_abs_pA', '?')}) "
+            f"/ -{neg:.0f} pA ({src.get('neg_abs_pA', 'same as +')})  "
+            f"readout={args.readout}")
+
+
+def lif_from_cell(cell: dict) -> dict:
+    """``ni_torch_dummy.set_cell`` kwargs for an LIF shaped like ``cell``.
+
+    R, tau and rest come straight from the calibration. The threshold puts
+    the LIF's rheobase at the cell's (``vth = EL + R * rheobase``), and the
+    refractory period sets the rate at twice rheobase to the calibrated one
+    (``1 / rate = t_ref + tau * ln 2``), which also caps the rate the way
+    the cell's slow repolarization does. There is no depolarization block.
+    """
+    R = float(cell["R_MOhm"]) * 1e6
+    tau = float(cell["tau_ms"]) * 1e-3
+    EL = float(cell.get("V_rest_mV", -70.0)) * 1e-3
+    rheo = float(cell["rheobase_pA"])
+    vth = EL + R * rheo * 1e-12
+    raw = cell.get("raw") or {}
+    rate2 = None
+    if raw.get("amps_pA") and raw.get("rates_Hz"):
+        rate2 = float(np.interp(2 * rheo, raw["amps_pA"], raw["rates_Hz"]))
+    if not rate2 or rate2 <= 0:
+        rate2 = float(cell.get("fI_slope_linear_Hz_per_pA")
+                      or cell.get("fI_slope_Hz_per_pA") or 0.2) * rheo
+    t_ref = float(np.clip(1.0 / rate2 - tau * np.log(2.0), 2e-3, 50e-3))
+    return dict(R=R, tau=tau, EL=EL, vth=vth, vreset=EL, t_ref=t_ref)
 
 
 def apply_cell(args: argparse.Namespace, cell: dict) -> argparse.Namespace:
@@ -187,6 +297,12 @@ def apply_cell(args: argparse.Namespace, cell: dict) -> argparse.Namespace:
 
 def build_clamp(args, cell: dict, *, runtime_s: float = 2.0, grad_mode=None):
     from ni_torch_layer import NiDAQClampLayer
+    if args.backend == "dummy":
+        import ni_torch_dummy  # on sys.path via ni_torch_layer
+        if getattr(args, "dummy_from_cell", False) and cell_from_file(cell):
+            ni_torch_dummy.set_cell(**lif_from_cell(cell))
+        else:
+            ni_torch_dummy.reset_cell()
     return NiDAQClampLayer(
         dt_ms=DT_MS,
         scalefactor_in=args.scalefactor_in,

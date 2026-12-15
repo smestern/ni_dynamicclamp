@@ -12,10 +12,20 @@ Jacobian with the right sign, gain and temporal smoothing.
 
 Model (everything in pA, per batch column):
 
-    I_f(t)   = exponential low-pass of I with time constant tau  (unit DC gain)
-    V_twin   = baseline + R * I_f                                (passive RC)
-    rate(Hz) = fI_slope * s * softrect((I_f - rheobase) / s)     (soft f-I curve)
-    r_twin   = rate * dt                                         (expected spikes / step)
+    I_f(t)   = exponential low-pass of I with time constant tau      (unit DC gain)
+    I_s(t)   = the same with tau_spk (rate path; default tau_spk = tau)
+    V_twin   = baseline + R * I_f                                    (passive RC)
+    rate(Hz) = fI_slope * s * softrect((I_s - rheobase) / s)         (soft f-I curve)
+    r_twin   = rate * dt                                             (expected spikes / step)
+
+The spike path gets its own, faster filter. A real cell fires its first
+spike 10-40 ms after a step, well before the membrane has charged
+(tau_m ~ 30 ms on the rig), so filtering the rate with tau_m put the
+twin's spikes too late and predicted about half the measured count. On
+the 2026-12-11 rig trials a fitted tau_spk of 2-7 ms brought the
+predicted/measured count ratio from 0.4-0.5 to ~1.05.
+:func:`fit_spike_model` fits rheobase, slope and tau_spk to recorded
+trials (calibrate_cell.py, and once per epoch in train_classifier.py).
 
 ``softrect(x) = (x + sqrt(x^2 + 1)) / 2`` is a smooth rectifier like
 softplus, but its slope below rheobase decays as ``1 / (4 x^2)`` rather
@@ -33,8 +43,9 @@ overwrites the twin of the cell you are recording from.
 from __future__ import annotations
 
 import math
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -44,8 +55,9 @@ import torch.nn as nn
 # soft_pA is the surrogate width of the spike gradient, not a measured
 # property: 30 pA let spikes-only readouts separate silent classes (5 digits:
 # 40% at 10 pA -> 58% at 30, 64% at 60; 3 digits break out by epoch 6).
+# tau_spk_ms=None means "same as tau_ms".
 DEFAULT_TWIN = dict(R_MOhm=150.0, tau_ms=20.0, rheobase_pA=133.0,
-                    fI_slope_Hz_per_pA=0.4, soft_pA=30.0)
+                    fI_slope_Hz_per_pA=0.4, soft_pA=30.0, tau_spk_ms=None)
 
 
 class CellTwin(nn.Module):
@@ -53,16 +65,15 @@ class CellTwin(nn.Module):
                  tau_ms: float = DEFAULT_TWIN["tau_ms"],
                  rheobase_pA: float = DEFAULT_TWIN["rheobase_pA"],
                  fI_slope_Hz_per_pA: float = DEFAULT_TWIN["fI_slope_Hz_per_pA"],
-                 soft_pA: float = DEFAULT_TWIN["soft_pA"]):
+                 soft_pA: float = DEFAULT_TWIN["soft_pA"],
+                 tau_spk_ms: Optional[float] = DEFAULT_TWIN["tau_spk_ms"]):
         super().__init__()
-        if tau_ms <= 0 or R_MOhm <= 0 or soft_pA <= 0:
-            raise ValueError("tau_ms, R_MOhm and soft_pA must be positive")
         self.dt_ms = float(dt_ms)
-        self.params = dict(R_MOhm=float(R_MOhm), tau_ms=float(tau_ms),
-                           rheobase_pA=float(rheobase_pA),
-                           fI_slope_Hz_per_pA=float(fI_slope_Hz_per_pA),
-                           soft_pA=float(soft_pA))
+        self.params: dict = {}
         self._kernel_cache: dict = {}
+        self.set_params(R_MOhm=R_MOhm, tau_ms=tau_ms, rheobase_pA=rheobase_pA,
+                        fI_slope_Hz_per_pA=fI_slope_Hz_per_pA, soft_pA=soft_pA,
+                        tau_spk_ms=tau_spk_ms)
 
     @classmethod
     def from_cell(cls, dt_ms: float, cell: Optional[Mapping] = None) -> "CellTwin":
@@ -72,26 +83,47 @@ class CellTwin(nn.Module):
             kw.update({k: float(cell[k]) for k in DEFAULT_TWIN if cell.get(k) is not None})
         return cls(dt_ms, **kw)
 
+    def set_params(self, **kw):
+        """Update twin parameters (keys as in ``DEFAULT_TWIN``), e.g. after a refit."""
+        unknown = set(kw) - set(DEFAULT_TWIN)
+        if unknown:
+            raise KeyError(f"unknown twin parameter(s): {sorted(unknown)}")
+        p = dict(self.params)
+        p.update({k: (None if v is None else float(v)) for k, v in kw.items()})
+        for k in ("R_MOhm", "tau_ms", "soft_pA"):
+            if p[k] is None or p[k] <= 0:
+                raise ValueError("tau_ms, R_MOhm and soft_pA must be positive")
+        if p.get("tau_spk_ms") is not None and p["tau_spk_ms"] <= 0:
+            raise ValueError("tau_spk_ms must be positive")
+        self.params = p
+        self._kernel_cache.clear()
+
+    @property
+    def tau_spk_ms(self) -> float:
+        """Rate-path filter time constant (``tau_ms`` unless set)."""
+        t = self.params.get("tau_spk_ms")
+        return self.params["tau_ms"] if t is None else t
+
     def extra_repr(self) -> str:
-        return ", ".join(f"{k}={v:g}" for k, v in self.params.items())
+        return ", ".join(f"{k}={v:g}" for k, v in self.params.items() if v is not None)
 
     # ---- internals ----
 
-    def _kernel_fft(self, n_fft: int, T: int, dtype, device) -> torch.Tensor:
-        key = (n_fft, T, dtype, device)
+    def _kernel_fft(self, tau_ms: float, n_fft: int, T: int, dtype, device) -> torch.Tensor:
+        key = (tau_ms, n_fft, T, dtype, device)
         if key not in self._kernel_cache:
-            a = math.exp(-self.dt_ms / self.params["tau_ms"])
-            j = torch.arange(T, dtype=torch.float64)
-            h = (1.0 - a) * torch.pow(torch.tensor(a, dtype=torch.float64), j)
+            h = exp_kernel(torch.tensor(tau_ms, dtype=torch.float64), self.dt_ms, T)
             self._kernel_cache[key] = torch.fft.rfft(
                 h.to(device=device, dtype=dtype), n=n_fft)
         return self._kernel_cache[key]
 
-    def filter(self, I: torch.Tensor) -> torch.Tensor:
-        """Causal exponential low-pass along dim 0 of ``(T, B)``, unit DC gain."""
+    def filter(self, I: torch.Tensor, tau_ms: Optional[float] = None) -> torch.Tensor:
+        """Causal exponential low-pass along dim 0 of ``(T, B)``, unit DC gain.
+        ``tau_ms`` defaults to the membrane time constant."""
+        tau_ms = self.params["tau_ms"] if tau_ms is None else float(tau_ms)
         T = I.shape[0]
         n_fft = 1 << (2 * T - 1).bit_length()
-        H = self._kernel_fft(n_fft, T, I.dtype, I.device)
+        H = self._kernel_fft(tau_ms, n_fft, T, I.dtype, I.device)
         Y = torch.fft.rfft(I, n=n_fft, dim=0) * H.unsqueeze(-1)
         return torch.fft.irfft(Y, n=n_fft, dim=0)[:T]
 
@@ -102,8 +134,8 @@ class CellTwin(nn.Module):
         p = self.params
         I_f = self.filter(I)
         V = baseline_V.unsqueeze(0) + I_f * (p["R_MOhm"] * 1e-6)   # MOhm * pA = uV
-        s = p["soft_pA"]
-        rate = p["fI_slope_Hz_per_pA"] * s * softrect((I_f - p["rheobase_pA"]) / s)
+        I_s = I_f if self.tau_spk_ms == p["tau_ms"] else self.filter(I, self.tau_spk_ms)
+        rate = soft_rate(I_s, p["rheobase_pA"], p["fI_slope_Hz_per_pA"], p["soft_pA"])
         return V, rate * (self.dt_ms * 1e-3)
 
 
@@ -113,4 +145,122 @@ def softrect(x: torch.Tensor) -> torch.Tensor:
     return 0.5 * (x + torch.sqrt(x * x + 1.0))
 
 
-__all__ = ["CellTwin", "DEFAULT_TWIN", "softrect"]
+def soft_rate(I_s, rheobase_pA, slope_Hz_per_pA, soft_pA):
+    """Soft f-I curve in Hz: ``slope * s * softrect((I_s - rheobase) / s)``."""
+    return slope_Hz_per_pA * soft_pA * softrect((I_s - rheobase_pA) / soft_pA)
+
+
+def exp_kernel(tau_ms: torch.Tensor, dt_ms: float, T: int) -> torch.Tensor:
+    """Causal exponential kernel ``(1 - a) a^j``, ``a = exp(-dt / tau)``, unit DC
+    gain. Differentiable in ``tau_ms``."""
+    a = torch.exp(-dt_ms / tau_ms)
+    j = torch.arange(T, dtype=tau_ms.dtype, device=tau_ms.device)
+    return (1.0 - a) * torch.exp(j * torch.log(a))
+
+
+def _lowpass(I: torch.Tensor, tau_ms: torch.Tensor, dt_ms: float) -> torch.Tensor:
+    T = I.shape[0]
+    n_fft = 1 << (2 * T - 1).bit_length()
+    H = torch.fft.rfft(exp_kernel(tau_ms, dt_ms, T), n=n_fft)
+    return torch.fft.irfft(torch.fft.rfft(I, n=n_fft, dim=0) * H.unsqueeze(-1),
+                           n=n_fft, dim=0)[:T]
+
+
+FIT_KEYS = ("rheobase_pA", "fI_slope_Hz_per_pA", "tau_spk_ms")
+
+
+def fit_spike_model(I, counts, dt_ms: float, params: Mapping, *,
+                    fit: Sequence[str] = FIT_KEYS, steps: int = 300, lr: float = 0.05,
+                    min_trials: int = 30, min_spikes: int = 20,
+                    max_trials: int = 1500, seed: int = 0):
+    """Fit the twin's spike path to recorded trials by Poisson likelihood.
+
+    Parameters
+    ----------
+    I : (T, N) array/tensor of pA
+        Current of each trial (any time step ``dt_ms``).
+    counts : (N, K) array/tensor
+        Measured spike counts in K equal time bins (``T`` is cut to a
+        multiple of K, as in the classifier's readout).
+    params : mapping
+        Current twin parameters (``CellTwin.params``); the fit starts there.
+        ``soft_pA`` is held fixed: it is the surrogate width, and fitting it
+        would make it as sharp as the data allow, killing the gradient for
+        silent classes.
+    fit : keys to fit, from ``FIT_KEYS``. The rest are held at ``params``.
+
+    Returns ``(new_params, info)``, or ``(None, info)`` if the data are too
+    thin or the fit does not lower the likelihood. Bounds: rheobase in
+    [0, max(2 * start, 50)] pA, slope in [0.02, 2] Hz/pA, tau_spk in
+    [0.5, 50] ms.
+    """
+    I = torch.as_tensor(np.asarray(I), dtype=torch.float64)
+    C = torch.as_tensor(np.asarray(counts), dtype=torch.float64)
+    T, N = I.shape
+    K = C.shape[1]
+    info = dict(n_trials=int(N), n_spikes=int(C.sum().item()))
+    if N < min_trials or info["n_spikes"] < min_spikes:
+        info["skipped"] = "too few trials or spikes"
+        return None, info
+    if N > max_trials:                       # keep the fit cheap; most recent trials
+        I, C, N = I[:, -max_trials:], C[-max_trials:], max_trials
+    Tk = (T // K) * K
+    p0 = dict(params)
+    s = float(p0["soft_pA"])
+    rheo0 = float(p0["rheobase_pA"])
+    tau0 = float(p0.get("tau_spk_ms") or p0["tau_ms"])
+    lo_hi = dict(rheobase_pA=(0.0, max(2 * rheo0, 50.0)),
+                 fI_slope_Hz_per_pA=(0.02, 2.0), tau_spk_ms=(0.5, 50.0))
+
+    # Unconstrained coordinates: rheobase in units of soft_pA, log slope, log tau.
+    u = torch.zeros(3, dtype=torch.float64)
+    base = torch.tensor([rheo0, math.log(float(p0["fI_slope_Hz_per_pA"])), math.log(tau0)],
+                        dtype=torch.float64)
+    mask = torch.tensor([k in fit for k in FIT_KEYS], dtype=torch.float64)
+
+    def unpack(u):
+        v = base + mask * u * torch.tensor([s, 1.0, 1.0], dtype=torch.float64)
+        return v[0], torch.exp(v[1]), torch.exp(v[2])
+
+    def nll(u):
+        rheo, slope, tau = unpack(u)
+        r = soft_rate(_lowpass(I, tau, dt_ms), rheo, slope, s) * (dt_ms * 1e-3)
+        pred = r[:Tk].reshape(K, Tk // K, N).sum(1).T + 1e-9      # (N, K)
+        return (pred - C * torch.log(pred)).mean()
+
+    with torch.enable_grad():
+        nll0 = float(nll(u))
+        u.requires_grad_(True)
+        opt = torch.optim.Adam([u], lr=lr)
+        for _ in range(steps):
+            opt.zero_grad()
+            loss = nll(u)
+            loss.backward()
+            opt.step()
+    with torch.no_grad():
+        rheo, slope, tau = unpack(u.detach())
+        new = dict(p0)
+        vals = dict(rheobase_pA=float(rheo), fI_slope_Hz_per_pA=float(slope),
+                    tau_spk_ms=float(tau))
+        for k in fit:
+            lo, hi = lo_hi[k]
+            new[k] = min(max(vals[k], lo), hi)
+        # Evaluate the clamped parameters.
+        uc = torch.tensor([(new["rheobase_pA"] - rheo0) / s,
+                           math.log(new["fI_slope_Hz_per_pA"] / float(p0["fI_slope_Hz_per_pA"])),
+                           math.log(float(new.get("tau_spk_ms") or tau0) / tau0)],
+                          dtype=torch.float64)
+        nll1 = float(nll(uc))
+    info.update(nll_before=nll0, nll_after=nll1)
+    if not nll1 < nll0:
+        info["skipped"] = "fit did not improve the likelihood"
+        return None, info
+    rheo, slope, tau = unpack(uc)
+    with torch.no_grad():
+        r = soft_rate(_lowpass(I, tau, dt_ms), rheo, slope, s) * (dt_ms * 1e-3)
+        info["count_ratio"] = float(r[:Tk].sum() / max(C.sum().item(), 1e-9))
+    return new, info
+
+
+__all__ = ["CellTwin", "DEFAULT_TWIN", "softrect", "soft_rate", "exp_kernel",
+           "fit_spike_model", "FIT_KEYS"]

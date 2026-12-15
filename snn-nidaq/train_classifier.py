@@ -25,6 +25,16 @@ Saves on completion (or Ctrl-C)::
     runs/<ts>_metrics.csv     -- per-epoch loss / acc / wall time
     runs/<ts>_config.json     -- resolved arguments
     runs/<ts>_traces.npz      -- raw V, I, spikes of every trial (common.TraceRecorder)
+
+Between cell trials (no cell time), by default:
+
+* **head replay**: the readout head takes extra steps on the spike features
+  of the last ``--replay-window`` epochs of training trials (replay.py);
+* **twin refit**: once per epoch the twin's spike slope and tau_spk are
+  refitted to those trials, tracking the cell as it runs down;
+* a ``[cell]`` report of spikes per digit and of count vs current, which
+  warns about silent classes and depolarization block (it never changes
+  the rail).
 """
 from __future__ import annotations
 
@@ -40,7 +50,15 @@ import torch
 import torch.nn as nn
 
 import common
+from cell_twin import fit_spike_model
 from classifier_model import evaluate, make_mnist_subset
+from replay import TrialBuffer, bin_counts, count_report, replay_head
+
+# Per-epoch twin refit: the spike slope and the rate-path filter. Rheobase
+# stays at the calibrated value; once training has settled the currents
+# cluster at a few class levels and no longer pin it down (fits drifted to
+# ~6 pA on the 2026-12-11 5-digit trials).
+REFIT_KEYS = ("fI_slope_Hz_per_pA", "tau_spk_ms")
 
 
 class _CellBudgetExceeded(Exception):
@@ -59,7 +77,7 @@ def parse_args():
     g.add_argument("--n-per-class-test", type=int, default=None)
     g.add_argument("--lr", type=float, default=None)
     g.add_argument("--grad-clip", type=float, default=None,
-                   help="Clip grad norm. Preset: 1.0 (dummy), off (real).")
+                   help="Clip grad norm; 0 = off. Preset: 1.0 (dummy), off (real).")
     g.add_argument("--rail-penalty", type=float, default=None,
                    help="Weight of model.rail_loss(drive), which keeps the pre-tanh "
                         "drive out of the flat part of the +-max_abs_pA rail. "
@@ -76,6 +94,23 @@ def parse_args():
                         "gaps while Python computes). Training stops before an epoch "
                         "that would pass it, or mid-epoch as a backstop; checkpoints "
                         "are still saved. Preset: 30 (real), 0 = off (dummy).")
+    g.add_argument("--replay", action=argparse.BooleanOptionalAction, default=None,
+                   help="Head replay between cell trials (default on).")
+    g.add_argument("--replay-steps", type=int, default=None,
+                   help="Head-only steps after each training batch (default 4).")
+    g.add_argument("--replay-epoch-steps", type=int, default=None,
+                   help="Head-only steps at the end of each epoch, before the test pass "
+                        "(default 200).")
+    g.add_argument("--replay-window", type=int, default=None,
+                   help="Epochs of training trials kept for replay and the twin refit "
+                        "(default 3).")
+    g.add_argument("--replay-batch", type=int, default=None, help="Default 32.")
+    g.add_argument("--head-lr", type=float, default=None,
+                   help="Learning rate of the readout head (default 1e-3 with replay; "
+                        "--lr without).")
+    g.add_argument("--twin-refit", action=argparse.BooleanOptionalAction, default=None,
+                   help="Refit the twin's spike slope and tau_spk to the buffered trials "
+                        "once per epoch (default on; twin grad mode only).")
     g.add_argument("--save-traces", action=argparse.BooleanOptionalAction, default=True,
                    help="Save raw V / I / spikes of every trial to <ts>_traces.npz "
                         "(default on; ~9 KB per 100 ms trial).")
@@ -89,15 +124,50 @@ def parse_args():
     return p.parse_args()
 
 
+def epoch_housekeeping(args, model, clamp, buf, head_opt, gen, loss_fn, digits, refit):
+    """End of a training epoch, before the test pass: replay, twin refit and
+    the [cell] report. Runs at 0 pA. Returns extra metrics."""
+    extra = {}
+    if args.replay:
+        r = replay_head(model.head, buf, head_opt, args.replay_epoch_steps,
+                        args.replay_batch, gen, loss_fn)
+        if r is not None:
+            extra["replay_loss"] = r
+            print(f"[replay] {args.replay_epoch_steps} head steps on {len(buf)} trials, "
+                  f"loss {r:.3f}")
+    if refit:
+        I_np, C_np, _ = buf.arrays()
+        new, info = fit_spike_model(I_np, C_np, args.enc_dt_ms, clamp.twin.params,
+                                    fit=REFIT_KEYS, seed=args.seed)
+        if new is not None:
+            clamp.twin.set_params(**{k: new[k] for k in REFIT_KEYS})
+            print(f"[twin] refit on {info['n_trials']} trials: slope "
+                  f"{new['fI_slope_Hz_per_pA']:.3f} Hz/pA  tau_spk {new['tau_spk_ms']:.1f} ms  "
+                  f"(NLL {info['nll_before']:.3f} -> {info['nll_after']:.3f}, "
+                  f"count ratio {info['count_ratio']:.2f})")
+        else:
+            print(f"[twin] refit skipped: {info.get('skipped')}")
+        p = clamp.twin.params
+        extra.update(twin_slope=p["fI_slope_Hz_per_pA"], twin_tau_spk_ms=clamp.twin.tau_spk_ms)
+    lines, cinfo = count_report(buf, digits)
+    for line in lines:
+        print(line)
+    extra["fI_peak_obs_pA"] = cinfo["fI_peak_obs_pA"]
+    return extra
+
+
 def main():
     args = parse_args()
     explicit = common.explicit_op(args)
+    head_lr_cli = args.head_lr
     init_state, init_cfg = (common.load_checkpoint(args.init_from)
                             if args.init_from else (None, {}))
     common.resolve(args, common.model_config(init_cfg), common.PRESETS[args.backend])
+    if head_lr_cli is None and not args.replay:
+        args.head_lr = args.lr               # replay off: exactly the old single optimizer
     cell = common.load_cell(args.cell)
     common.apply_cell(args, cell)
-    k = common.scale_operating_point(args, cell, init_cfg, explicit)
+    op_src = common.resolve_operating_point(args, cell, init_cfg, explicit)
 
     if args.seed < 0:
         args.seed = torch.seed() % (2 ** 31)
@@ -131,18 +201,27 @@ def main():
             print(f"[budget] WARNING: only ~{int(cap_s // est_epoch_s)} of {epochs} epochs "
                   f"fit; training will stop at the cap.")
     print(f"[cell] {cell['source']}: R={cell['R_MOhm']:.0f} MOhm  tau={cell['tau_ms']:.1f} ms  "
-          f"rheobase={cell['rheobase_pA']:.0f} pA  spike_thresh={args.spike_thresh_mV:.0f} mV")
-    print(f"[drive] bias={args.bias_pA:.1f} pA  gain={args.gain_pA:.1f} pA  "
-          f"rail=+{args.max_abs_pA:.0f}/-{(args.neg_abs_pA or args.max_abs_pA):.0f} pA  "
-          + (f"(scaled x{k:.3g} = {common.trained_R_MOhm(init_cfg):.0f} / "
-             f"{cell['R_MOhm']:.0f} MOhm" if args.scale_to_cell else "(not scaled")
-          + (f"; given on CLI: {', '.join(sorted(explicit))}" if explicit else "")
-          + f")  readout={args.readout}")
+          f"rheobase={cell['rheobase_pA']:.0f} pA  spike_thresh={args.spike_thresh_mV:.0f} mV"
+          + ("  (dummy LIF shaped like this cell)"
+             if args.backend == "dummy" and args.dummy_from_cell and common.cell_from_file(cell)
+             else ""))
+    print(common.format_drive(args, op_src))
+    if "warning" in op_src:
+        print(f"[drive] WARNING: {op_src['warning']}")
 
     clamp = common.build_clamp(args, cell, runtime_s=daq_secs * 1.5)
     t_start = time.time()                       # the cell is in the loop from here
     rec = common.TraceRecorder(t_start) if args.save_traces else None
     print(f"[daq] backend={clamp.backend_name}  grad_mode={clamp.grad_mode}")
+    refit = bool(args.twin_refit) and clamp.grad_mode == "twin"
+    if clamp.twin is not None:
+        print(f"[twin] {clamp.twin.extra_repr()}" + ("  (refit each epoch)" if refit else ""))
+    buf = TrialBuffer(max(1, args.replay_window) * n_train)
+    gen = torch.Generator().manual_seed(args.seed)
+    if args.replay:
+        print(f"[replay] {args.replay_steps} head steps per batch + {args.replay_epoch_steps} "
+              f"per epoch, batch {args.replay_batch}, window {args.replay_window} epochs "
+              f"({buf.capacity} trials), head lr {args.head_lr:g}")
 
     config = {k: v for k, v in vars(args).items()}
     metrics: list[dict] = []
@@ -158,7 +237,14 @@ def main():
                 print("[init] WARNING: checkpoint does not match this architecture; "
                       "unmatched weights stay at their initial values.")
 
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        # Two optimizers so the head can learn faster than the encoder (and
+        # take replay steps). With replay off and head_lr == lr this is the
+        # same as one Adam over all parameters.
+        head_params = list(model.head.parameters())
+        head_ids = {id(p) for p in head_params}
+        opt = torch.optim.Adam([p for p in model.parameters() if id(p) not in head_ids],
+                               lr=args.lr)
+        head_opt = torch.optim.Adam(head_params, lr=args.head_lr)
         loss_fn = nn.CrossEntropyLoss()
 
         if args.no_train:
@@ -192,17 +278,26 @@ def main():
                 if args.i_penalty:
                     dev = (tr["I"] - model.bias_pA) / 100.0
                     loss = loss + args.i_penalty * dev.pow(2).mean()
+                head_opt.zero_grad()
                 loss.backward()
-                if args.grad_clip is not None:
+                if args.grad_clip:                          # None or 0 = off
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 opt.step()
+                head_opt.step()
                 model.project_()
                 running_loss += ce.item() * y.numel()   # report CE only
                 correct += (logits.argmax(1) == y).sum().item()
                 seen += y.numel()
+                buf.add(tr["feats"], y, tr["I"][::model.ratio],
+                        bin_counts(tr["spikes"], model.n_bins))
+                if args.replay:
+                    replay_head(model.head, buf, head_opt, args.replay_steps,
+                                args.replay_batch, gen, loss_fn)
             # Train acc is accumulated over the epoch's own passes, so the
             # training set is not run through the cell a second time.
             train_acc = correct / seen
+            extra = epoch_housekeeping(args, model, clamp, buf, head_opt, gen, loss_fn,
+                                       digits, refit)
             hook = rec.hook(epoch + 1, "test") if rec is not None else None
             test_acc = evaluate(model, test_loader, record=hook)
             wall = time.time() - t0
@@ -214,7 +309,7 @@ def main():
                   f"train_acc={train_acc:.3f}  test_acc={test_acc:.3f}  "
                   f"({wall:.1f}s{used})")
             metrics.append(dict(epoch=epoch + 1, loss=avg_loss, train_acc=train_acc,
-                                test_acc=test_acc, wall_s=wall, elapsed_s=elapsed))
+                                test_acc=test_acc, wall_s=wall, elapsed_s=elapsed, **extra))
             if test_acc > best_acc:
                 best_acc = test_acc
                 common.save_checkpoint(best_path, model, config)
@@ -235,8 +330,9 @@ def main():
                 print(f"[save] {pt_path}")
                 if metrics:
                     csv_path = os.path.join(out_dir, f"{ts}_metrics.csv")
+                    keys = list(dict.fromkeys(k for m in metrics for k in m))
                     with open(csv_path, "w", newline="") as f:
-                        w = csv.DictWriter(f, fieldnames=list(metrics[0].keys()))
+                        w = csv.DictWriter(f, fieldnames=keys, restval="")
                         w.writeheader()
                         w.writerows(metrics)
                     print(f"[save] {csv_path}")

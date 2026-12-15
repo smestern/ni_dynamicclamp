@@ -113,34 +113,130 @@ def test_spike_readout_ignores_membrane_potential(clamp):
         _model(clamp, readout="bogus")
 
 
-def test_scale_operating_point(tmp_path):
-    import argparse, json
-    cell = dict(common.DEFAULT_CELL, R_MOhm=618.0)
+def _op_args(**kw):
+    import argparse
+    a = argparse.Namespace(gain_pA=50.0, max_abs_pA=350.0, neg_abs_pA=None, bias_pA=62.5,
+                           scale_to_cell=True, readout="both", neg_mV=25.0)
+    vars(a).update(kw)
+    return a
 
-    def ns(**kw):
-        a = argparse.Namespace(gain_pA=50.0, max_abs_pA=350.0, scale_to_cell=True)
-        vars(a).update(kw)
-        return a
+
+def test_operating_point_voltage_readouts_scale_by_R(tmp_path):
+    import json
+    cell = dict(common.DEFAULT_CELL, R_MOhm=618.0, source="c.json")
     # dummy-trained checkpoint (no cell_R_MOhm) on a 618 MOhm cell
-    a = ns()
-    k = common.scale_operating_point(a, cell, {"max_abs_pA": 350.0}, explicit=set())
-    assert k == pytest.approx(150 / 618)
+    a = _op_args()
+    src = common.resolve_operating_point(a, cell, {"max_abs_pA": 350.0}, explicit=set())
     assert a.gain_pA == pytest.approx(12.14, abs=0.01) and a.max_abs_pA == pytest.approx(84.95, abs=0.01)
-    assert a.cell_R_MOhm == 618.0
+    assert a.cell_R_MOhm == 618.0 and "x0.243" in src["max_abs_pA"]
     # values given on the CLI are never scaled
-    a = ns(max_abs_pA=100.0)
-    common.scale_operating_point(a, cell, {}, explicit={"max_abs_pA"})
+    a = _op_args(max_abs_pA=100.0)
+    src = common.resolve_operating_point(a, cell, {}, explicit={"max_abs_pA"})
     assert a.max_abs_pA == 100.0 and a.gain_pA == pytest.approx(50 * 150 / 618)
+    assert src["max_abs_pA"] == "CLI"
     # a checkpoint trained on this cell is not rescaled; nor with --no-scale-to-cell
-    a = ns(gain_pA=12.0, max_abs_pA=85.0)
-    assert common.scale_operating_point(a, cell, {"cell_R_MOhm": 618.0}, set()) == 1.0
-    a = ns(scale_to_cell=False)
-    assert common.scale_operating_point(a, cell, {}, set()) == 1.0 and a.max_abs_pA == 350.0
+    a = _op_args(gain_pA=12.0, max_abs_pA=85.0)
+    common.resolve_operating_point(a, cell, {"cell_R_MOhm": 618.0}, set())
+    assert (a.gain_pA, a.max_abs_pA) == (12.0, 85.0)
+    a = _op_args(scale_to_cell=False)
+    common.resolve_operating_point(a, cell, {}, set())
+    assert a.max_abs_pA == 350.0
     # legacy rig config: R comes from its calibration JSON
     cj = tmp_path / "c_cell.json"
     cj.write_text(json.dumps(dict(common.DEFAULT_CELL, R_MOhm=618.0)))
     assert common.trained_R_MOhm({"backend": "real", "cell": str(cj)}) == 618.0
     assert common.trained_R_MOhm({"backend": "dummy"}) == 150.0
+
+
+def test_operating_point_spikes_readout_from_f_i_peak():
+    cell = dict(common.DEFAULT_CELL, R_MOhm=700.0, rail_pA=225.0, source="c.json")
+    a = _op_args(readout="spikes")
+    src = common.resolve_operating_point(a, cell, {"max_abs_pA": 350.0}, set())
+    assert a.max_abs_pA == 225.0 and src["max_abs_pA"] == "cell f-I peak"
+    assert a.neg_abs_pA == pytest.approx(25.0 / 700.0 * 1000.0)        # ~35.7 pA
+    assert a.gain_pA == 50.0                                            # not R-scaled
+    # CLI wins for every key
+    a = _op_args(readout="spikes", max_abs_pA=300.0, neg_abs_pA=40.0, gain_pA=60.0)
+    src = common.resolve_operating_point(a, cell, {}, {"max_abs_pA", "neg_abs_pA", "gain_pA"})
+    assert (a.max_abs_pA, a.neg_abs_pA, a.gain_pA) == (300.0, 40.0, 60.0)
+    line = common.format_drive(a, src)
+    assert "scaled" not in line and line.count("(CLI)") == 3
+    # a cell JSON from before rail_pA existed: R-scaled rail and a warning
+    old = dict(cell, rail_pA=None)
+    a = _op_args(readout="spikes")
+    src = common.resolve_operating_point(a, old, {}, set())
+    assert a.max_abs_pA == pytest.approx(350.0 * 150 / 700) and "warning" in src
+    # the negative rail never exceeds the positive one
+    a = _op_args(readout="spikes", max_abs_pA=20.0)
+    common.resolve_operating_point(a, old, {}, {"max_abs_pA"})
+    assert a.neg_abs_pA == 20.0
+
+
+def test_lif_from_cell_matches_calibration():
+    """A dummy shaped like a 700 MOhm cell is recovered by the calibration."""
+    cell = common.load_cell(common.TYPICAL_CELL)
+    kw = common.lif_from_cell(cell)
+    import ni_torch_dummy
+    ni_torch_dummy.set_cell(**kw)
+    try:
+        layer = NiDAQClampLayer(dt_ms=0.1, use_dummy=True, settle_ms=150.0)
+        try:
+            amps = np.arange(-50.0, 301.0, 25.0)
+            with torch.no_grad():
+                out = layer(torch.from_numpy(np.tile(amps, (2000, 1))))
+        finally:
+            layer.close()
+    finally:
+        ni_torch_dummy.reset_cell()
+    res, raw, notes = analyse(amps, out.V.numpy() * 1e3, out.spikes.numpy(),
+                              out.baseline.numpy() * 1e3, 0.1)
+    assert res["R_MOhm"] == pytest.approx(cell["R_MOhm"], rel=0.10)
+    assert res["tau_ms"] == pytest.approx(cell["tau_ms"], rel=0.15)
+    assert res["rheobase_pA"] == pytest.approx(cell["rheobase_pA"], abs=25.0)
+    rate2 = np.interp(2 * cell["rheobase_pA"], amps, raw["rates_Hz"])
+    assert rate2 == pytest.approx(np.interp(2 * cell["rheobase_pA"], cell["raw"]["amps_pA"],
+                                            cell["raw"]["rates_Hz"]), abs=7.0)
+
+
+def _synthetic_protocol(dt=0.1, T=2000):
+    """Steps with full first spikes, attenuating later spikes, and (above
+    200 pA) a depolarization-block plateau at -20 mV with noise crossings."""
+    rng = np.random.default_rng(0)
+    amps = np.arange(-50.0, 301.0, 25.0)
+    V = np.full((T, len(amps)), -70.0) + rng.normal(0, 0.2, (T, len(amps)))
+    for j, a in enumerate(amps):
+        V[:, j] += a * 0.1 if a < 50 else 0.0           # 100 MOhm, passive
+        if a < 75:
+            continue
+        isi = int(round(1000.0 / (0.12 * a) / dt))       # ~0.12 Hz/pA
+        times = np.arange(int(10 / dt) + int(1500 / a), T, isi)
+        for k, t0 in enumerate(times):
+            block = a > 200 and k >= 2
+            if block:                                    # plateau + noise near -20 mV
+                V[t0:t0 + isi, j] = -21.0 + rng.normal(0, 1.5, len(V[t0:t0 + isi, j]))
+                continue
+            peak = 30.0 - (a - 75) * 0.05 * k            # later spikes attenuate
+            V[t0 - 60:t0 - 5, j] = np.linspace(-70, -28, 55)  # < 10 mV/ms
+            V[t0 - 5:t0, j] = np.linspace(-28, -20.5, 5)      # AP threshold ~-28 mV
+            V[t0:t0 + 15, j] = np.linspace(-15, peak, 15)  # slow rise: peak > 1 ms later
+            V[t0 + 15:t0 + 30, j] = np.linspace(peak, -60, 15)
+    return amps, V
+
+
+def test_calibration_counts_only_real_spikes():
+    from ni_torch_layer import detect_spikes
+    amps, V = _synthetic_protocol()
+    S = np.stack([detect_spikes(V[:, j], -20.0, 20) for j in range(len(amps))], axis=1)
+    res, raw, notes = analyse(amps, V, S, np.full(len(amps), -70.0), 0.1, window_ms=200.0)
+    assert res["ap_peak_mV"] == pytest.approx(30.0, abs=0.5)       # first-spike peak
+    assert -20.0 < res["spike_detect_mV"] < 0.0
+    counts = np.asarray(raw["counts_window"])
+    # noise on the -20 mV plateau is counted at -20 mV, but not after the recount
+    assert (S.sum(0)[amps > 200] > counts[amps > 200]).all()
+    assert counts[amps > 200].max() <= 2
+    assert res["fI_peak_pA"] == amps[counts == counts.max()].min() <= 200
+    assert res["rail_pA"] == res["fI_peak_pA"] <= amps.max()
+    assert res["tau_spk_ms"] is not None and res["fI_slope_Hz_per_pA"] > 0
 
 
 def test_legacy_checkpoint_reads_out_both(tmp_path, clamp):

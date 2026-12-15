@@ -9,12 +9,14 @@ This folder puts a living neuron (or a dummy stand-in) inside a PyTorch autograd
 ```
 image (784)
   -> rate-encode at 1 ms steps -> Linear(784, H) -> snn.Synaptic LIF (fixed decays)
-  -> Linear(H, 1) -> bias_pA + gain_pA * z -> ±max_abs_pA * tanh(...)   <-- 1-channel bottleneck (pA)
+  -> Linear(H, 1) -> bias_pA + gain_pA * z -> tanh rail, +max_abs_pA / -neg_abs_pA   <-- 1-channel bottleneck (pA)
   -> zero-order hold to the 0.1 ms DAQ step
   -> NiDAQClampLayer (real or dummy cell)                              <-- raw V, spike onsets, baseline
-  -> 10 time bins x [mean(V - baseline) / 10 mV, log1p(spike count)]
-  -> Linear(20, 32) -> ReLU -> Linear(32, classes)
+  -> 10 time bins x log1p(spike count)                                 <-- the cell's spikes only
+  -> Linear(10, 32) -> ReLU -> Linear(32, classes)
 ```
+
+**The readout sees only the cell's spikes** (`--readout spikes`, the default since 2026-12-11), as a downstream neuron would. `--readout both` adds the mean V per bin (the earlier model) and `--readout voltage` uses V alone. With V in the readout, 3 digits stayed at 97-100% while cell 1 was dying (rest went from -77 to -43 mV, and it spiked in only 9-50% of trials per epoch): subthreshold DC levels alone carry 3 classes.
 
 ## How the layer talks to the cell
 
@@ -33,11 +35,17 @@ image (784)
 
 | mode | forward | backward |
 |---|---|---|
-| `twin` (default) | measured V and spikes | through `CellTwin` ([cell_twin.py](cell_twin.py)), a passive RC model with a soft f-I curve, parameterized from the calibration |
+| `twin` (default) | measured V and spikes | through `CellTwin` ([cell_twin.py](cell_twin.py)): a passive RC model for V and a soft f-I curve for spikes, parameterized from the calibration and refitted every epoch (see below) |
 | `surrogate` | measured | identity `dV/dI = 1`; spikes get no gradient |
 | `detach` | measured | none (only the head trains) |
 
 On the dummy, the twin and identity modes reach similar test accuracy (~95%), but the twin drives the training loss down much faster (0.02 vs 0.26 after 6 epochs). `detach` plateaus near 70%.
+
+**The twin's spike path** is `rate = slope * s * softrect((I_s - rheobase) / s)`, where `I_s` is the current low-passed with `tau_spk_ms`.
+- **The fast filter.** `tau_spk_ms` is separate from (and much shorter than) the membrane tau, because real cells fire their first spike 10–40 ms into a step, long before the membrane has charged. On the 2026-12-11 rig trials, filtering with tau_m (~30 ms) made the twin predict half the measured spikes; a fitted `tau_spk` of 2–7 ms brought that to ~1.0.
+- **softrect.** It is used instead of softplus because its slope below rheobase decays as 1/x² rather than exponentially: a class sitting 200 pA below rheobase still gets a gradient and can be pulled out of silence.
+- **soft_pA.** It is a surrogate width (30 pA), not a measured property, and is never fitted.
+- **Refitting.** The calibration fits `fI_slope_Hz_per_pA` and `tau_spk_ms`; training refits them every epoch to the recorded trials (`--twin-refit`, default on). Rheobase stays at the calibrated value, since the training currents cluster at a few class levels and don't pin it down.
 
 ## Setup
 
@@ -53,7 +61,7 @@ Run every command below from inside `snn-nidaq/`.
 |---|---|---|---|
 | `tests/` | no | Layer contract, spike detection, model, calibration analysis | `pytest tests/` |
 | `demo_torch_dummy.py` | no | Smallest example of the layer in a training loop | `python demo_torch_dummy.py` |
-| `calibrate_cell.py` | optional | Current-step protocol giving R_in, tau, rheobase, f-I and AP threshold as `runs/<ts>_cell.json` | `python calibrate_cell.py --backend real` |
+| `calibrate_cell.py` | optional | Current-step protocol giving R_in, tau, rheobase, f-I, the f-I peak (rail), the spike detector and the twin's spike fit as `runs/<ts>_cell.json`. `--from-traces` re-analyses a saved protocol without a cell. | `python calibrate_cell.py --backend real` |
 | `train_classifier.py` | optional | Train or evaluate the MNIST classifier | `python train_classifier.py [--backend real --cell ...]` |
 | `debug_plot.py` | optional | Plot the image, `I(t)` and raw `V(t)` for one sample per class | `python debug_plot.py --init-from runs/<ts>_best.pt` |
 | `fit_proxy.py` | optional | Fit the `sLIFin` proxy to a brian2 LIF, the dummy or the real cell | `python fit_proxy.py [--use-daq [--use-dummy]]` |
@@ -64,15 +72,26 @@ Run every command below from inside `snn-nidaq/`.
    ```bash
    pytest tests/
    ```
-2. **Train offline** on the dummy (about 2 s per epoch, ~95% test accuracy on {0,1,7}):
+2. **Train offline** on the dummy (a few seconds per epoch). By default the dummy LIF is shaped like a typical rig cell, [cells/typical_700MOhm.json](cells/typical_700MOhm.json): 709 MΩ, tau 30 ms, rheobase 62.5 pA, and f-I set through the refractory period. It has no depolarization block. Training then uses that cell's operating point (bias 62.5 pA, rail +250/−35 pA), so the weights transfer to the rig. `--cell none --no-dummy-from-cell` gives back the old 150 MΩ LIF.
    ```bash
-   python train_classifier.py
+   python train_classifier.py --digits 0 1 7 --epochs 20 --out-dir runs/pre700_3d
+   python train_classifier.py --digits 0 1 3 7 9 --epochs 20 --num-steps 2000 --out-dir runs/pre700_5d_200ms
    ```
+   - **3 digits:** about 98% on the 700 MΩ dummy.
+   - **5 digits:** about 70% at 100 ms and up to 79% at 200 ms.
+   - **Silent classes limit 5 digits:** most seeds end with two silent digits, and the `[cell]` line warns about it. Pick the seed that keeps only one.
+   - **Parallel runs:** give each its own `--out-dir` (they share a timestamp), and set `OMP_NUM_THREADS` (e.g. 2–4). Six runs at the default 16 threads each slowed every run about 25×.
 3. **Calibrate the cell** on the rig. This takes ~5 s of cell time and steps -50 to +300 pA (change the range with `--i-min/--i-max`):
    ```bash
    python calibrate_cell.py --backend real
    ```
-   Check the figure (`runs/<ts>_cell.png`). The JSON sets the twin, the bottleneck operating point (`bias_pA` = rheobase) and the spike threshold.
+   Check the figure (`runs/<ts>_cell.png`).
+   - **What the JSON sets:**
+     - the twin;
+     - the operating point: bias = rheobase, positive rail = `rail_pA`, the f-I peak;
+     - the spike detector (`spike_detect_mV`, 35% of the way from AP threshold to peak).
+   - **The rail** comes from the spikes counted in the first `--window-ms` (100) of each step: the step with the most spikes, the lowest such step on a tie. Above that current the cell starts to go into depolarization block, and spike counts fall.
+   - **Older calibrations** (before 2026-12-12) can be re-analysed without the cell: `python calibrate_cell.py --from-traces runs/<ts>_cell_traces.npz` writes `<ts>_cell_reanalysed.json`. The old analysis took the AP peak 2 ms after a −20 mV crossing, and it counted noise on the depolarization-block plateau as spikes. That gave peaks of −14 mV instead of +34 and inflated the f-I at high current.
 4. **Dry run on the rig**, which checks wiring and the V trace without training:
    ```bash
    python debug_plot.py --backend real --cell runs/<ts>_cell.json --init-from runs/<ts>_best.pt
@@ -80,9 +99,18 @@ Run every command below from inside `snn-nidaq/`.
    ```
 5. **Train on the rig**, warm-started from the offline weights:
    ```bash
-   python train_classifier.py --backend real --cell runs/<ts>_cell.json --init-from runs/<ts>_best.pt
+   python train_classifier.py --backend real --cell runs/<ts>_cell.json --init-from runs/pre700_3d/<ts>_best.pt
+   # 5 digits, 200 ms trials: ~43 s of wall time per epoch, so 20 epochs is ~14 min of the cell
+   python train_classifier.py --backend real --cell runs/<ts>_cell.json --digits 0 1 3 7 9 \
+       --num-steps 2000 --epochs 20 --init-from runs/pre700_5d_200ms/<ts>_best.pt
    ```
-   The operating point is not stored in checkpoints, so a dummy-trained model is re-centred on the rig cell's rheobase. With the rig preset (batch 1, 60 samples), training from scratch stalls around 70% on the dummy; warm-starting reaches 93–97%.
+   - **What gets re-fitted:** the operating point is not stored in checkpoints, so the model is re-centred on this cell's rheobase, f-I peak and R. The twin is refitted to this cell every epoch.
+   - **Why warm-start:** with the rig preset (batch 1, 60 samples), training from scratch stalls around 70% on the dummy.
+   - **What to expect** (rig preset, on a dummy shaped like cell 2 after rundown at 561 MΩ, starting from the 700 MΩ warm starts; mean of the last 10 epochs):
+     - 3 digits: 96%, against 93% with replay and refit off.
+     - 5 digits: 70% at 100 ms, 84% at 200 ms.
+
+     The dummy has no noise or rundown, so it doesn't show the head lag seen on cell 2. The case for replay rests on the real recorded trials (79% → 93% offline).
 
 Settings resolve as: CLI flag, then the checkpoint's config (for model shape), then the cell JSON, then `PRESETS[backend]` in [common.py](common.py), then defaults. Run any script with `--help` to see all flags.
 
@@ -111,8 +139,21 @@ Files are saved even when you stop a run with Ctrl-C. `runs/` is **gitignored**.
 - **Only one `NiDAQClampLayer` can exist per process.** The C side keeps its task handles in globals. Call `.close()` before you create another one; the scripts already do this in `finally` blocks.
 - **Rig time adds up.** Each sample costs `num_steps × 0.1 ms + settle_ms` of cell time (150 ms by default). At batch size 1, compute adds about 21 ms per sample, during which the cell sits at 0 pA. The rig preset (3 digits, 60 train + 30 test samples, 30 epochs) comes to about 15.5 s per epoch, or roughly 8 min in total. The script prints the plan as `[budget]`.
 - **`--max-cell-min` (30 on the real backend, off on the dummy) caps the wall-clock time the cell is in the loop**, counted from the start of the DAQ. Training stops before any epoch that would pass the cap, or mid-epoch as a backstop, and the checkpoints are still saved. Calibration and dry runs are separate commands, so leave a few minutes of the cell's lifetime for them.
-- **`max_abs_pA` (500 pA) is a safety limit for the cell.** It is a fixed tanh limit, not a learnable parameter. Tighten it with `--max-abs-pA` for delicate cells (350 pA matches 500 pA on 3 digits).
-- **Scale the current to the cell's input resistance.** Dummy-trained weights assume the dummy's 150 MΩ. On a real cell, pass `--gain-pA` and `--max-abs-pA` multiplied by `150 / R_MOhm` from the calibration. The voltage swings then match what the head was trained on, and the cell gets no more current than it needs. On a 618 MΩ cell, the unscaled 350 pA model drove the membrane passively toward −230 mV; `--gain-pA 12 --max-abs-pA 85` keeps it near −105 mV, as on the dummy. Before 2026-12-11, `max_abs_pA` was stored in the checkpoint weights and silently overrode `--max-abs-pA` on warm-starts. That is fixed, and old checkpoints load fine.
+- **The current rails are a safety limit for the cell.** They are fixed tanh limits, not learnable: `+max_abs_pA` for depolarizing current and `-neg_abs_pA` for hyperpolarizing current. The `[drive]` line at startup prints both, with where each value came from. With a spikes readout and a calibrated cell (`--scale-to-cell`, the default):
+  - **Positive rail = the cell's f-I peak** (`rail_pA` from the calibration, about 225–250 pA on the 2026-12-11 cells). On 5 digits, the network pushed a class to 250–260 pA, past the peak, and got fewer spikes. The twin's f-I keeps rising there, so its gradient pushed further into block.
+  - **Negative rail = `--neg-mV` / R** (25 mV, so about 36 pA at 700 MΩ). A silent class needs only a little hyperpolarization. Cell 1 died after about 21 min of unscaled −350 pA on 618 MΩ, which drove it passively toward −230 mV.
+  - **The gain is not scaled.** The classes are coded by spike count, which follows the f-I curve, not R.
+
+  With `--readout both/voltage`, gain and rails are instead scaled by `R_trained / R_cell`, so the cell sees the voltage swings the weights were trained on. Values given on the command line are never changed. A cell JSON without `rail_pA` (calibrated before 2026-12-12) falls back to R-scaling and prints a warning. Before 2026-12-11, `max_abs_pA` was stored in the checkpoint weights and silently overrode `--max-abs-pA` on warm-starts. That is fixed, and old checkpoints load fine.
+- **Head replay (`--replay`, default on).** Every training trial's spike features stay in a buffer (the last `--replay-window` = 3 epochs of training trials, never test trials). The head takes `--replay-steps` (4) extra steps on them after each cell trial, plus `--replay-epoch-steps` (200) before each test pass, at `--head-lr` (1e-3). This costs no cell time.
+  - **Why:** on cell 2 the recorded spikes held 97% of the 3-digit information, but the network averaged 79%: at batch size 1 the head couldn't keep up with the encoder. Refitting a head on the last 3 epochs of those recorded trials gave 93% (5 digits: 51% → 59%).
+  - **On the 150 MΩ dummy,** replay plus refit took 3 digits from 94% to 98% and 5 digits from 58% to 76%.
+  - `--no-replay` gives back the old single optimizer.
+- **The `[cell]` lines each epoch** show the mean spikes per digit and warn when:
+  - two or more digits are silent, which a spikes-only readout cannot tell apart;
+  - the spike count falls with current, a sign that the cell has run down into depolarization block below the rail.
+
+  They are warnings only: the rail never changes mid-run. Lower `--max-abs-pA` on the next run if needed.
 - **`--rail-penalty` (default 1.0) keeps the drive off the rail.** Without it, the encoder pushes whole classes deep into the tanh limit, where tanh' ≈ 0.001 and the encoder stops getting gradient, so classes stuck on the same rail never separate. On 5 digits, 7 and 9 merged and accuracy plateaued at 78%; with the penalty it reached 86%, and 10 digits went from 59% to 64%. The penalty is zero while `|I| ≤ 0.76 × max_abs_pA`, so it also lowers the current the cell sees. λ=5 did worse than 1. Set it to 0 to get the old behaviour.
 - `--i-penalty` (an L2 penalty on drive away from the operating point, default off) is a blunter tool: ≥0.02 cut 3-digit accuracy to ~65%.
 - **`scalefactor_in` / `scalefactor_out` are set by the wiring** (amplifier gain), not by code style. See [AGENTS.md](../AGENTS.md).
@@ -123,7 +164,9 @@ Files are saved even when you stop a run with Ctrl-C. `runs/` is **gitignored**.
 | File | Role |
 |---|---|
 | `ni_torch_layer.py` | `NiDAQClampLayer`, `ClampOut`, `detect_spikes`. Loads `ni_interface/ni_torch.py` (real) or `ni_torch_dummy.py` (spiking LIF). |
-| `cell_twin.py` | `CellTwin`: the differentiable cell model for `grad_mode="twin"` |
+| `cell_twin.py` | `CellTwin`: the differentiable cell model for `grad_mode="twin"`; `fit_spike_model` |
+| `replay.py` | `TrialBuffer`, head replay, the per-epoch `[cell]` report |
+| `cells/typical_700MOhm.json` | A typical rig cell (cell 2 of 2026-12-11), default `--cell` for the dummy |
 | `classifier_model.py` | `SNN_DAQ_Classifier`, `make_mnist_subset`, `evaluate` |
 | `common.py` | Presets, shared CLI flags, clamp/model builders, checkpoint and cell-JSON I/O |
 | `train_classifier.py` | Training/eval entry point, dummy or real |

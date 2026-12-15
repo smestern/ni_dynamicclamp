@@ -148,3 +148,35 @@ def test_twin_spike_gradient_survives_far_below_rheobase():
     r2.sum().backward()
     assert g_far > 1e-4 * I2.grad.abs().mean().item()      # softplus gave ~2e-9
     assert (r >= 0).all()
+
+
+def test_twin_tau_spk_default_matches_old_model():
+    """tau_spk_ms=None: the rate path is filtered with tau_m, as before."""
+    import math
+    from cell_twin import CellTwin, softrect
+    twin = CellTwin(0.1)
+    I = torch.rand(400, 3, dtype=torch.float64) * 300
+    V, r = twin(I, torch.zeros(3, dtype=torch.float64))
+    a = math.exp(-0.1 / 20.0)                       # the old kernel, built with pow
+    import numpy as np
+    h = (1 - a) * a ** np.arange(400.0)
+    I_f = torch.stack([torch.from_numpy(np.convolve(I[:, b].numpy(), h)[:400])
+                       for b in range(3)], dim=1)
+    rate = 0.4 * 30 * softrect((I_f - 133.0) / 30)
+    assert torch.allclose(r, rate * 1e-4, rtol=1e-9, atol=1e-12)
+    assert torch.allclose(V, I_f * 150e-6, rtol=1e-9, atol=1e-12)
+
+
+def test_twin_set_params_invalidates_kernel_cache():
+    from cell_twin import CellTwin
+    twin = CellTwin(0.1, rheobase_pA=50.0)
+    I = torch.full((300, 1), 120.0)
+    _, r1 = twin(I, torch.zeros(1))
+    twin.set_params(tau_spk_ms=2.0)
+    _, r2 = twin(I, torch.zeros(1))
+    assert r2[:100].sum() > 1.5 * r1[:100].sum()    # faster spike path fires earlier
+    twin.set_params(tau_spk_ms=None)
+    _, r3 = twin(I, torch.zeros(1))
+    assert torch.equal(r1, r3)
+    with pytest.raises(KeyError):
+        twin.set_params(bogus=1.0)

@@ -41,12 +41,15 @@ def main():
     args = parse_args()
     explicit = common.explicit_op(args)
     state, cfg = (common.load_checkpoint(args.init_from) if args.init_from else (None, {}))
-    common.resolve(args, common.model_config(cfg))
+    rig = {k: v for k, v in common.PRESETS[args.backend].items()
+           if k in ("cell", "dummy_from_cell")}
+    common.resolve(args, common.model_config(cfg), rig)
     cell = common.load_cell(args.cell)
     common.apply_cell(args, cell)
-    k = common.scale_operating_point(args, cell, cfg, explicit)
-    print(f"[drive] bias={args.bias_pA:.1f} gain={args.gain_pA:.1f} rail=+-{args.max_abs_pA:.0f} pA "
-          f"(scale x{k:.3g})  readout={args.readout}")
+    src = common.resolve_operating_point(args, cell, cfg, explicit)
+    print(common.format_drive(args, src))
+    if "warning" in src:
+        print(f"[drive] WARNING: {src['warning']}")
     torch.manual_seed(args.seed)
 
     import matplotlib
