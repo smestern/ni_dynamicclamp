@@ -4,7 +4,10 @@ This folder puts a living neuron (or a dummy stand-in) inside a PyTorch autograd
 
 - **`NiDAQClampLayer`** ([ni_torch_layer.py](ni_torch_layer.py)) is an `nn.Module`. It sends a current trace `I(t)` (pA) to the cell through the NI-DAQ and returns `ClampOut(V, spikes, baseline)`: the raw membrane V (volts), the detected spike onsets, and the resting V before each trial.
 - **MNIST "cell-as-bottleneck" classifier** ([classifier_model.py](classifier_model.py), [train_classifier.py](train_classifier.py)): an SNN encoder squeezes each image into a single current trace, the cell responds, and a small head classifies the response.
+- **Fully spiking comparison** ([spiking_model.py](spiking_model.py), [compare_on_cell.py](compare_on_cell.py)): the version to use on the next cell. Every connection carries spikes, the cell gets synaptic currents, and the script tests whether learning goes through the living neuron. See [below](#does-the-living-neuron-matter).
 - **Proxy fitting** ([fit_proxy.py](fit_proxy.py), [utils_snn.py](utils_snn.py)) trains a differentiable spiking model (`sLIFin`) to reproduce a target neuron's spike timing.
+
+The classifier in `train_classifier.py` (2026-12-11 runs):
 
 ```
 image (784)
@@ -63,6 +66,7 @@ Run every command below from inside `snn-nidaq/`.
 | `demo_torch_dummy.py` | no | Smallest example of the layer in a training loop | `python demo_torch_dummy.py` |
 | `calibrate_cell.py` | optional | Current-step protocol giving R_in, tau, rheobase, f-I, the f-I peak (rail), the spike detector and the twin's spike fit as `runs/<ts>_cell.json`. `--from-traces` re-analyses a saved protocol without a cell. | `python calibrate_cell.py --backend real` |
 | `train_classifier.py` | optional | Train or evaluate the MNIST classifier | `python train_classifier.py [--backend real --cell ...]` |
+| `compare_on_cell.py` | optional | Train fully spiking networks from scratch and compare them on one cell | `python compare_on_cell.py [--backend real --cell ...]` |
 | `debug_plot.py` | optional | Plot the image, `I(t)` and raw `V(t)` for one sample per class | `python debug_plot.py --init-from runs/<ts>_best.pt` |
 | `fit_proxy.py` | optional | Fit the `sLIFin` proxy to a brian2 LIF, the dummy or the real cell | `python fit_proxy.py [--use-daq [--use-dummy]]` |
 
@@ -113,6 +117,57 @@ Run every command below from inside `snn-nidaq/`.
      The dummy has no noise or rundown, so it doesn't show the head lag seen on cell 2. The case for replay rests on the real recorded trials (79% → 93% offline).
 
 Settings resolve as: CLI flag, then the checkpoint's config (for model shape), then the cell JSON, then `PRESETS[backend]` in [common.py](common.py), then defaults. Run any script with `--help` to see all flags.
+
+## Does the living neuron matter?
+
+`train_classifier.py` can't answer this. Its 3-digit rig run started from an encoder that was already about 97% accurate on a model of the cell, and the encoder was no better afterwards. Its current was also a weighted sum of the hidden units' membrane voltages, so the network's spikes never reached the cell, and some digits arrived as a 500 Hz square wave.
+
+`compare_on_cell.py` starts from an untrained, fully spiking network:
+
+```
+image -> Poisson spikes (up to 100 Hz per pixel)
+  -> 64 LIF units, 80% excitatory / 20% inhibitory
+  -> each unit spike adds a postsynaptic current (rise/decay 0.5/5 ms exc, 1/10 ms inh; peak <= 60 pA)
+  -> tanh rail -> the cell -> spikes
+  -> delayed synapses -> 32 LIF units -> one output LIF unit per digit; the one that fires most is the answer
+```
+
+There is no holding current. `SpikingClassifier.tune_` scales the random network so that its units fire at about 35 Hz and the cell spikes 1-2 times per trial. It uses images only, no labels.
+
+Three networks start as copies of the same random network:
+
+| Network | Training | What comparing it with `neuron` shows |
+|---|---|---|
+| `neuron` | through the cell | |
+| `decoder` | same images and input spikes, but only the decoder learns | whether learning goes through the cell |
+| `model` | beforehand, on an LIF built from the calibration; only tested on the cell | whether the living neuron adds anything beyond that model |
+
+```bash
+python compare_on_cell.py                                      # rehearsal on the dummy, ~3 min
+python calibrate_cell.py --backend real                        # ~5 s
+python compare_on_cell.py --backend real --cell runs/<ts>_cell.json --trials 20 --n-final 5   # wiring check
+python compare_on_cell.py --backend real --cell runs/<ts>_cell.json                           # ~12 min of the cell
+```
+
+- **Order on the cell:** `neuron` and `decoder` batches alternate, so rundown affects both equally. Then all three take a final test on 150 new images. Last, 30 of the currents are repeated 5 times, to measure how often the cell agrees with itself.
+- **Stopping early:** Ctrl-C goes straight to the final test, and a second Ctrl-C saves and stops. `--max-cell-min` (30) also leaves time for the final test.
+- **Output:** `runs/<ts>_compare_*`, with accuracies, paired differences and 95% intervals over images in `_summary.json` and `_summary.png`. `_traces.npz` adds `arm`, `phase`, `item` and the network's own spikes (`unit_spikes`).
+
+Dummy results (3 digits, 1500 trials per network). The stand-in is always the 709 MΩ typical cell; the "living" cell is another LIF that differs from it:
+
+| "Living" cell | Starts | `neuron` | `decoder` | `model` |
+|---|---|---|---|---|
+| Cell 2 after rundown (561 MΩ) | 5 | 84-95% | 39-49% | 84-93% |
+| Fires twice as fast, rheobase 40 pA | 3 | 93-97% | 39-45% | 72-93% |
+| 1100 MΩ, rheobase 35 pA | 3 | 89-96% | 42-43% | 63-67% |
+| 350 MΩ, rheobase 125 pA | 3 | 89-93% | 37-40% | 61-66% |
+| Fires half as fast, rheobase 100 pA | 3 | 89-94% | 43-47% | 36-42% |
+
+Training through the cell works for every cell. A network trained on a model transfers only if the model is close enough. These "living" cells are still LIFs with no noise or rundown, so how a real neuron compares with a model fitted to it is open: that is what the rig run measures.
+
+`neuron` is not warm-started: it begins at chance, and every one of its training trials is a recording from the cell. Only the gradient comes from a model (the cell's twin, refitted to the cell's own trials every 60 trials), because a living cell can't be differentiated. `model` is a separate control network.
+
+**5 digits** (`--arms neuron decoder --digits 0 1 3 7 9 --trials 3000`, about 23 min of the cell): 66%, 76% and 52% from three starts on the rundown cell, against 29-31% for `decoder`; chance is 20%. Most of the errors are one or two digits the network never gets right.
 
 ## Outputs
 
@@ -170,6 +225,9 @@ Files are saved even when you stop a run with Ctrl-C. `runs/` is **gitignored**.
 | `classifier_model.py` | `SNN_DAQ_Classifier`, `make_mnist_subset`, `evaluate` |
 | `common.py` | Presets, shared CLI flags, clamp/model builders, checkpoint and cell-JSON I/O |
 | `train_classifier.py` | Training/eval entry point, dummy or real |
+| `spiking_model.py` | `SpikingClassifier`, `SpikingDecoder`: spikes at every connection, synaptic currents |
+| `compare_on_cell.py` | Trains and compares the `neuron`, `decoder` and `model` networks on one cell |
+| `figures/` | SVG figures of the 2026-12-11 recordings, their captions, and the script that makes them |
 | `calibrate_cell.py` | Current-step calibration that writes the cell JSON |
 | `debug_plot.py` | I/V diagnostic figure |
 | `utils_snn.py` | `sLIFin` proxy neuron, `VanRossum` / `EMD` spike losses, `fit_proxy()` loop |
