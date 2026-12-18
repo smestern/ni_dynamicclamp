@@ -1,14 +1,17 @@
-"""SVG figures of the 2026-12-11 rig recordings (cell 2, spikes-only readout).
+"""SVG figures 1 to 4 and the combined one, from the 2026-12-17 rig recordings.
 
     python figures/make_pitch_figures.py            # writes figures/*.svg
 
 Everything is computed from the recordings in ``runs/`` (not in git). Nothing
-touches the DAQ: the stand-in neuron is the LIF in ``ni_torch_dummy``, set
-from the ~5 s calibration by ``common.lif_from_cell``.
+touches the DAQ: the model neuron is the LIF in ``ni_torch_dummy``, set from
+the ~5 s calibration by ``common.lif_from_cell``. The examples come from neuron C
+(5 digits, timed current). The 2026-12-11 version is in git (``bde77df``).
 
 Text stays text in the SVGs (Arial/Helvetica), so labels can be edited in
 Inkscape or Illustrator.
 """
+import argparse
+import json
 import logging
 import os
 import sys
@@ -26,6 +29,7 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [ROOT, os.path.join(ROOT, os.pardir, "ni_interface")]
 
 import common  # noqa: E402
+import compare_on_cell as cc  # noqa: E402
 import ni_torch_dummy as dummy  # noqa: E402
 from ni_torch_layer import detect_spikes  # noqa: E402
 
@@ -37,7 +41,10 @@ INK, MUTED, GRID, PALE = "#191919", "#666666", "#e3e3e3", "#c4c4c4"
 
 W = 7.2                 # figure width, inches (183 mm, a full journal page)
 DT = 0.1                # DAQ step, ms
-LAST = 20               # the swap test uses test trials from epochs > LAST
+
+# Runs of 2026-12-17: neuron -> recording.
+THREE = {"A": "20261217_173901", "B": "20261217_190637", "D": "20261217_222037"}
+FIVE = {"B": "20261217_195038", "C": "20261217_204358", "D": "20261217_221030"}
 
 logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 plt.rcParams.update({
@@ -59,69 +66,66 @@ plt.rcParams.update({
 # Data
 # ---------------------------------------------------------------------------
 
-def run_lif(I, cell):
-    """The stand-in's V (mV) and spikes for the currents ``I`` (trials, T) pA."""
-    dummy.reset_cell()
-    dummy.set_cell(**common.lif_from_cell(cell))
-    dummy.init_ni(dt_ms=DT)
-    V, S = np.zeros(I.shape), np.zeros(I.shape, np.uint8)
+def load_raw(ts):
+    d = dict(np.load(os.path.join(ROOT, "runs", f"{ts}_compare_traces.npz")))
+    d["config"] = json.loads(str(d["config"]))
+    return d
+
+
+def load_run(ts):
+    """Final test of the network that learned through the neuron, and the swap
+    test: its currents into the LIF, read by the same decoder."""
+    d = load_raw(ts)
+    cfg = d["config"]
+    final, rep = ((d["phase"] == k) & (d["arm"] == 0) for k in (2, 3))
+    r = {k: d[k][final] for k in ("I_pA", "V_mV", "spikes", "label", "image")}
+    r.update(digits=list(cfg["digits"]), real=d["pred"][final], cfg=cfg)
+    cell = common.load_cell(os.path.join(ROOT, cfg["cell"]))
+    clamp = cc.stand_in_clamp(argparse.Namespace(**cfg), cell)
     try:
-        for i, x in enumerate(I):
-            v, _ = dummy.run_step_loop(np.r_[np.zeros(500), x], DT)   # 50 ms settle
-            V[i], S[i] = v[500:] * 1e3, detect_spikes(v, -0.005, 20)[500:]
+        net = cc.build_net(cfg, clamp)
+        path = os.path.join(ROOT, "runs", f"{ts}_compare_nets.pt")
+        net.load_state_dict(torch.load(path, map_location="cpu")["neuron"])
+
+        def model(I):
+            with torch.no_grad():
+                o = clamp(torch.tensor(I).T)
+                return o.V.numpy().T * 1e3, net.head(net.features(o)).argmax(1).numpy()
+        r["V_lif"], r["lif"] = model(r["I_pA"])
+        rep_lif = model(d["I_pA"][rep])[1]
     finally:
-        dummy.clean_up()
-        dummy.reset_cell()
-    return V, S
-
-
-def load_run(train_ts, before_ts, cell_ts):
-    """One training run plus the swap test on its last epochs' test trials."""
-    runs = os.path.join(ROOT, "runs", "20261211_")
-    d = dict(np.load(f"{runs}{train_ts}_traces.npz"))
-    before = np.load(f"{runs}{before_ts}_traces.npz")
-    cell = common.load_cell(f"{runs}{cell_ts}_cell_reanalysed.json")
-    digits = [int(x) for x in d["digits"]]
-
-    sd = torch.load(f"{runs}{train_ts}_classifier.pt", map_location="cpu")["state_dict"]
-    head = torch.nn.Sequential(torch.nn.Linear(10, 32), torch.nn.ReLU(),
-                               torch.nn.Linear(32, len(digits)))
-    head.load_state_dict({k[5:]: v for k, v in sd.items() if k.startswith("head.")})
-
-    def answer(S):
-        F = np.log1p(S.reshape(len(S), 10, -1).sum(-1).astype(np.float32))
-        with torch.no_grad():
-            return head(torch.tensor(F)).argmax(1).numpy()
-
-    test = (d["split"] == 1)
-    late = test & (d["epoch"] > LAST)
-    r = {k: d[k][late] for k in ("I_pA", "V_mV", "spikes", "label", "epoch", "image")}
-    r["V_lif"], r["S_lif"] = run_lif(r["I_pA"], cell)
-    r["real"], r["lif"] = answer(r["spikes"]), answer(r["S_lif"])
-    r["digits"] = digits
-
-    # (images, epochs) tables, so that images are the unit of the statistics
-    img = np.unique(r["image"], axis=0, return_inverse=True)[1].ravel()
-    eps = np.unique(r["epoch"])
-    at = np.array([[np.flatnonzero((img == k) & (r["epoch"] == e))[0] for e in eps]
-                   for k in range(img.max() + 1)])
-    pairs = np.triu_indices(len(eps), 1)
-    R, P, y = r["real"][at], r["lif"][at], r["label"][at[:, 0]]
-    r["y_img"] = y
-    r["acc_real"] = (R == y[:, None]).mean(1)
-    r["acc_lif"] = (P == y[:, None]).mean(1)
-    r["self"] = np.array([(a[:, None] == a[None])[pairs].mean() for a in R])
-    r["cross"] = (R == P).mean(1)
-
-    n_ep = int(d["epoch"].max())
-    r["test_acc"] = [np.mean(before["pred"] == before["label"])] + [
-        np.mean((d["pred"] == d["label"])[test & (d["epoch"] == e)])
-        for e in range(1, n_ep + 1)]
-    cur = lambda I, lab: [I[lab == c, 200:].mean() for c in range(len(digits))]
-    r["current"] = np.array([cur(before["I_pA"], before["label"])] + [
-        cur(d["I_pA"][test & (d["epoch"] == e)], d["label"][test & (d["epoch"] == e)])
-        for e in range(1, n_ep + 1)])
+        clamp.close()
+    r["ok_real"], r["ok_lif"] = (1.0 * (r[k] == r["label"]) for k in ("real", "lif"))
+    # The same current several times: agreement per current.
+    item, pred = d["item"][rep], d["pred"][rep]
+    r["self"], r["cross"] = [], []
+    for i in np.unique(item):
+        a, b = pred[item == i], rep_lif[item == i]
+        r["self"].append((a[:, None] == a[None])[np.triu_indices(len(a), 1)].mean())
+        r["cross"].append((a == b).mean())
+    r["self"], r["cross"] = np.array(r["self"]), np.array(r["cross"])
     return r
+
+
+def learning(ts, width=150):
+    """Accuracy on new training images, each answered before the network learned
+    from it, in blocks of ``width`` trials: ``(trials, neuron, decoder only)``.
+    Stops where the neuron was lost."""
+    d = load_raw(ts)
+    train = d["phase"] == 0
+    lost = d["epoch"][train & (d["baseline_mV"] > -55)]
+    # A single depolarized trial is not a lost neuron; ten in a row are.
+    end = d["epoch"][train].max() + d["config"]["batch_size"]   # "epoch" = trials seen before
+    for e in np.unique(lost):
+        m = train & (d["epoch"] >= e) & (d["epoch"] < e + 20)
+        if np.median(d["baseline_mV"][m]) > -55:
+            end = e
+            break
+    edges = np.arange(0, end + 1, width)
+    acc = [[np.mean((d["pred"] == d["label"])[train & (d["arm"] == a) & (d["epoch"] >= lo)
+                                               & (d["epoch"] < lo + width)])
+            for lo in edges[:-1]] for a in (0, 1)]
+    return edges[:-1] + width / 2, *np.array(acc)
 
 
 def boot_ci(v, n=10000):
@@ -173,19 +177,8 @@ def scalebar(ax, x0, y0, dx=None, dy=None, xt="", yt=""):
                     ha="left", va="center", fontsize=7, color=MUTED)
 
 
-t_ms = np.arange(1000) * DT
-
-
-def draw_current(ax, I):
-    """The current as injected (grey, updated every 1 ms) and its 4 ms mean.
-
-    The encoder's units fire in lockstep every second step, so some digits
-    reach the cell as a 500 Hz square wave on top of a steady level.
-    """
-    ax.step(t_ms[::10], I[::10], color=PALE, lw=0.6, where="post")
-    half = 20
-    mean = [I[max(0, i - half):i + half].mean() for i in range(len(I))]
-    ax.plot(t_ms, mean, color=INK, lw=1.4)
+def times(r):
+    return np.arange(r["I_pA"].shape[1]) * DT
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +194,8 @@ def schematic(fig, r, letters=("",)):
     bg = axes_in(fig, size, 0, 0, *size)
     bg.set(xlim=(0, size[0]), ylim=(0, size[1]))
     bg.axis("off")
-    k = typical(r, (r["label"] == 1) & (r["real"] == 1))
+    k = typical(r, (r["label"] == 0) & (r["real"] == 0))
+    t, T = times(r), r["I_pA"].shape[1] * DT
     ym = 1.72                                              # height of the forward path
 
     def arrow(p, q, color=INK, rad=0.0, lw=1.3, ls="-"):
@@ -219,26 +213,26 @@ def schematic(fig, r, letters=("",)):
     arrow((0.95, ym), (1.17, ym))
 
     # spiking network
-    cols = [(1.32, 5), (1.67, 6), (2.02, 1)]
-    pos = [[(x, ym + (j - (n - 1) / 2) * 0.155) for j in range(n)] for x, n in cols]
-    for a, b in zip(pos[:-1], pos[1:]):
-        for p in a:
-            for q in b:
-                bg.plot(*zip(p, q), color=GRID, lw=0.6, zorder=1)
-    for layer in pos:
-        for p in layer:
-            bg.add_patch(Circle(p, 0.05, fc="white", ec=INK, lw=1, zorder=2))
-    label(1.67, "Spiking network", "64 neurons")
+    cols = [(1.36, 6), (1.92, 7)]
+    pos = [[(x, ym + (j - (n - 1) / 2) * 0.145) for j in range(n)] for x, n in cols]
+    for p in pos[0]:
+        for q in pos[1]:
+            bg.plot(*zip(p, q), color=GRID, lw=0.6, zorder=1)
+    for k_layer, layer in enumerate(pos):
+        for j, p in enumerate(layer):                   # one in five is inhibitory
+            fc = INK if k_layer and j in (2,) else "white"
+            bg.add_patch(Circle(p, 0.05, fc=fc, ec=INK, lw=1, zorder=2))
+    label(1.67, "Spiking network", f"{r['cfg']['num_hidden']} neurons")
     arrow((2.12, ym), (2.34, ym))
 
     # current
     ax = axes_in(fig, size, 2.38, ym - 0.3, 0.78, 0.6)
-    ax.step(t_ms[::10], r["I_pA"][k][::10], color=INK, lw=1.3, where="post")
+    ax.plot(t, r["I_pA"][k], color=INK, lw=1.2)
     ax.axhline(0, color=PALE, lw=0.8, zorder=0)
-    ax.set(xlim=(-2, 102), ylim=(-60, 300))
+    ax.set(xlim=(-2, T + 2), ylim=(-85, 190))
     ax.axis("off")
-    bg.text(3.16, ym - 0.22, "0 pA", ha="right", va="top", fontsize=6.5, color=MUTED)
-    label(2.77, "Current", "injected, 100 ms")
+    bg.text(2.40, ym - 0.14, "0 pA", ha="left", va="top", fontsize=6.5, color=MUTED)
+    label(2.77, "Current", f"synaptic, {T:.0f} ms")
     arrow((3.2, ym), (3.42, ym))
 
     # the neuron (generic shape) and its pipette
@@ -264,8 +258,8 @@ def schematic(fig, r, letters=("",)):
 
     # its response
     ax = axes_in(fig, size, 4.66, ym - 0.3, 0.86, 0.6)
-    ax.plot(t_ms, r["V_mV"][k], color=NEURON, lw=1.2)
-    ax.set(xlim=(-2, 102), ylim=(-85, 45))
+    ax.plot(t, r["V_mV"][k], color=NEURON, lw=1.2)
+    ax.set(xlim=(-2, T + 2), ylim=(-85, 45))
     ax.axis("off")
     label(5.09, "Spikes", "the only output used")
     arrow((5.56, ym), (5.78, ym))
@@ -273,7 +267,7 @@ def schematic(fig, r, letters=("",)):
     # decoder and answer
     bg.add_patch(FancyBboxPatch((5.84, ym - 0.17), 0.56, 0.34, fc="white", ec=INK, lw=1,
                                 boxstyle="round,pad=0,rounding_size=0.06"))
-    label(6.12, "Decoder", "small network")
+    label(6.12, "Decoder", "spiking network")
     for yy in (-0.07, 0.0, 0.07):
         bg.plot([5.96, 6.28], [ym + yy] * 2, color=PALE, lw=1.6)
     arrow((6.44, ym), (6.66, ym))
@@ -311,7 +305,9 @@ TRIALS = (W, 3.6)
 def trials(fig, r, letters=("",)):
     size = TRIALS
     letter(fig, size, 0.05, size[1] - 0.03, letters[0])
-    x0, w, gap = 0.95, 1.85, 0.2
+    n, gap = len(r["digits"]), 0.14
+    x0, t, T = 0.72, times(r), r["I_pA"].shape[1] * DT
+    w = (W - x0 - 0.1 - (n - 1) * gap) / n
     for c, digit in enumerate(r["digits"]):
         x = x0 + c * (w + gap)
         m = r["label"] == c
@@ -321,12 +317,13 @@ def trials(fig, r, letters=("",)):
         fig.text((x + 0.5) / size[0], 3.35 / size[1], f"Digit {digit}", fontsize=8.5,
                  fontweight="bold", va="center")
         fig.text((x + 0.5) / size[0], 3.19 / size[1],
-                 "no spikes" if spk == 0 else f"{spk:.1f} spikes per trial",
+                 f"{spk:.1f} spikes",
                  fontsize=7.5, color=MUTED, va="center")
 
         ax = axes_in(fig, size, x, 2.4, w, 0.56)
-        draw_current(ax, r["I_pA"][k])
-        ax.set(xlim=(0, 100), ylim=(-70, 300), yticks=[0, 200], xticks=[])
+        ax.axhline(0, color=GRID, lw=0.8)
+        ax.plot(t, r["I_pA"][k], color=INK, lw=1.1)
+        ax.set(xlim=(0, T), ylim=(-80, 190), yticks=[0, 150], xticks=[])
         ax.spines["bottom"].set_visible(False)
         if c == 0:
             ax.set_ylabel("Current\n(pA)")
@@ -334,8 +331,8 @@ def trials(fig, r, letters=("",)):
             ax.set_yticklabels([])
 
         ax = axes_in(fig, size, x, 1.68, w, 0.62)
-        ax.plot(t_ms, r["V_mV"][k], color=NEURON, lw=1.1)
-        ax.set(xlim=(0, 100), ylim=(-110, 45), yticks=[-70, 0], xticks=[])
+        ax.plot(t, r["V_mV"][k], color=NEURON, lw=1.1)
+        ax.set(xlim=(0, T), ylim=(-100, 45), yticks=[-70, 0], xticks=[])
         ax.spines["bottom"].set_visible(False)
         if c == 0:
             ax.set_ylabel("Voltage\n(mV)")
@@ -344,9 +341,9 @@ def trials(fig, r, letters=("",)):
 
         ax = axes_in(fig, size, x, 0.42, w, 1.14)
         rows, cols = np.nonzero(r["spikes"][m])
-        ax.vlines(cols * DT, rows - 0.5, rows + 1.5, color=NEURON, lw=1.1)
-        ax.set(xlim=(0, 100), ylim=(m.sum(), 0), yticks=[0, m.sum()], xticks=[0, 50, 100])
-        ax.set_xlabel("Time from stimulus onset (ms)" if c == 1 else "")
+        ax.vlines(cols * DT, rows, rows + 1, color=NEURON, lw=1.1)
+        ax.set(xlim=(0, T), ylim=(m.sum(), 0), yticks=[0, m.sum()], xticks=[0, 50, 100])
+        ax.set_xlabel("Time (ms)")
         if c == 0:
             ax.set_ylabel("Trial")
         else:
@@ -373,7 +370,7 @@ def percent_axis(ax, chance=None, label=True):
         ax.axhline(chance, color=MUTED, lw=1.1, dashes=(5, 3.3), zorder=3)
 
 
-def swap(fig, r3, r5, letters=("",) * 5):
+def swap(fig, r, cells, letters=("",) * 5):
     size = SWAP
     top = size[1] - 0.03
     title = lambda x, y, s: fig.text(x / size[0], y / size[1], s, fontsize=8.5,
@@ -382,14 +379,14 @@ def swap(fig, r3, r5, letters=("",) * 5):
     # a: calibration
     letter(fig, size, 0.05, top, letters[0])
     title(0.28, top - 0.01, "Calibrate the neuron for 5 s …")
-    z = np.load(os.path.join(ROOT, "runs", "20261211_171225_cell_traces.npz"))
+    z = np.load(os.path.join(ROOT, "runs", os.path.basename(r["cfg"]["cell"]).replace(".json", "_traces.npz")))
     ax = axes_in(fig, size, 0.28, 2.3, 1.85, 1.6)
     t = np.arange(z["V_mV"].shape[1]) * float(z["dt_ms"])
     shown = [-50, 0, 50, 100, 200]
     for j, a in enumerate(shown):
         v = z["V_mV"][np.flatnonzero(z["amps_pA"] == a)[0]]
-        ax.plot(t, v + 62 * j, color=NEURON, lw=1.0)
-        ax.annotate(f"{a:+d} pA".replace("-", "−") if a else "0 pA", (t[-1], np.median(v[-200:]) + 62 * j),
+        ax.plot(t, v + 70 * j, color=NEURON, lw=1.0)
+        ax.annotate(f"{a:+d} pA".replace("-", "−") if a else "0 pA", (t[-1], np.median(v[-200:]) + 70 * j),
                     (4, 0), textcoords="offset points", va="center", fontsize=7,
                     color=MUTED)
     ax.axis("off")
@@ -402,47 +399,53 @@ def swap(fig, r3, r5, letters=("",) * 5):
     # b: the same current into both
     letter(fig, size, 2.72, top, letters[1])
     title(2.95, top - 0.01, "… then give a model neuron the same current")
-    k = typical(r3, (r3["label"] == 0) & (r3["real"] == 0) & (r3["lif"] == 1))
-    show_digit(axes_in(fig, size, 2.95, 3.36, 0.4, 0.4), r3["image"][k])
+    better = [np.sum((r["label"] == c) & (r["real"] == c) & (r["lif"] != c))
+              for c in range(len(r["digits"]))]
+    c = int(np.argmax(better))                          # the digit where the swap costs most
+    k = typical(r, (r["label"] == c) & (r["real"] == c) & (r["lif"] != c))
+    t, T = times(r), r["I_pA"].shape[1] * DT
+    show_digit(axes_in(fig, size, 2.95, 3.36, 0.4, 0.4), r["image"][k])
     xb, wb = 3.5, 2.1
     ax = axes_in(fig, size, xb, 3.4, wb, 0.36)
-    draw_current(ax, r3["I_pA"][k])
-    ax.set(xlim=(0, 100), ylim=(0, 260))
+    ax.axhline(0, color=GRID, lw=0.8)
+    ax.plot(t, r["I_pA"][k], color=INK, lw=1.2)
+    ax.set(xlim=(0, T), ylim=(-80, 190))
     ax.axis("off")
     fig.text((xb + wb + 0.1) / size[0], 3.58 / size[1], "injected current", fontsize=7.5,
              color=MUTED, va="center")
     for y0, V, col, name, says in (
-            (2.9, r3["V_mV"][k], NEURON, "Living neuron", r3["real"][k]),
-            (2.4, r3["V_lif"][k], MODEL, "Model neuron", r3["lif"][k])):
+            (2.9, r["V_mV"][k], NEURON, "Living neuron", r["real"][k]),
+            (2.4, r["V_lif"][k], MODEL, "Model neuron", r["lif"][k])):
         ax = axes_in(fig, size, xb, y0, wb, 0.46)
-        ax.plot(t_ms, V, color=col, lw=1.2)
-        ax.set(xlim=(0, 100), ylim=(-80, 45))
+        ax.plot(t, V, color=col, lw=1.2)
+        ax.set(xlim=(0, T), ylim=(-95, 45))
         ax.axis("off")
         fig.text((xb + wb + 0.1) / size[0], (y0 + 0.3) / size[1], name, fontsize=8,
                  va="center")
-        d = r3["digits"][says]
+        d = r["digits"][says]
         fig.text((xb + wb + 0.1) / size[0], (y0 + 0.13) / size[1],
-                 f"decoded as “{d}” " + ("(right)" if says == 0 else "(wrong)"),
+                 f"decoded as “{d}” " + ("(right)" if says == c else "(wrong)"),
                  fontsize=7.5, color=MUTED, va="center")
 
     # c: accuracy overall and per digit
-    y1, h = 0.45, 1.42
+    y1, h = 0.6, 1.27
     letter(fig, size, 0.05, 2.12, letters[2])
-    title(0.28, 2.11, "Same score, opposite mistakes")
-    ax = axes_in(fig, size, 0.55, y1, 2.75, h)
-    groups = [np.ones(len(r3["y_img"]), bool)] + [r3["y_img"] == c for c in range(3)]
-    x = np.array([0, 1.25, 2.25, 3.25])
-    bars(ax, x - 0.19, [100 * r3["acc_real"][g].mean() for g in groups], NEURON, 0.35)
-    bars(ax, x + 0.19, [100 * r3["acc_lif"][g].mean() for g in groups], MODEL, 0.35)
-    percent_axis(ax, 100 / 3)
-    ax.set(xlim=(-0.5, 3.75), xticks=x, ylabel="Correct (%)",
-           xticklabels=["All"] + [f"Digit {d}" for d in r3["digits"]])
+    title(0.28, 2.11, "Neuron C: more right answers than the model")
+    ax = axes_in(fig, size, 0.5, y1, 3.05, h)
+    n = len(r["digits"])
+    groups = [np.ones(len(r["label"]), bool)] + [r["label"] == c for c in range(n)]
+    x = np.r_[0, 1.25 + np.arange(n)]
+    bars(ax, x - 0.2, [100 * r["ok_real"][g].mean() for g in groups], NEURON, 0.37)
+    bars(ax, x + 0.2, [100 * r["ok_lif"][g].mean() for g in groups], MODEL, 0.37)
+    percent_axis(ax, 100 / n)
+    ax.set(xlim=(-0.5, n + 0.75), xticks=x, ylabel="Correct (%)",
+           xticklabels=["All"] + [f"{d}" for d in r["digits"]], xlabel="Digit")
 
     # d: agreement
-    letter(fig, size, 3.55, 2.12, letters[3])
-    title(3.78, 2.11, "Not just neuron noise")
-    ax = axes_in(fig, size, 4.05, y1, 1.25, h)
-    for xi, v, col in ((0, r3["self"], NEURON), (1, r3["cross"], MODEL)):
+    letter(fig, size, 3.72, 2.12, letters[3])
+    title(3.95, 2.11, "Not just noise")
+    ax = axes_in(fig, size, 4.2, y1, 1.05, h)
+    for xi, v, col in ((0, r["self"], NEURON), (1, r["cross"], MODEL)):
         lo, hi = 100 * boot_ci(v)
         ax.bar(xi, 100 * v.mean(), 0.42, color=col, lw=0)
         ax.plot([xi, xi], [lo, hi], color=INK, lw=1.1, solid_capstyle="butt")
@@ -452,14 +455,15 @@ def swap(fig, r3, r5, letters=("",) * 5):
     ax.set(xlim=(-0.55, 1.55), xticks=[0, 1], ylabel="Same answer (%)",
            xticklabels=["neuron vs\nitself", "neuron vs\nmodel"])
 
-    # e: five digits
-    letter(fig, size, 5.6, 2.12, letters[4])
-    title(5.83, 2.11, "Five digits")
-    ax = axes_in(fig, size, 6.1, y1, 0.75, h)
-    bars(ax, [-0.28], [100 * r5["acc_real"].mean()], NEURON, 0.5)
-    bars(ax, [0.28], [100 * r5["acc_lif"].mean()], MODEL, 0.5)
+    # e: every neuron
+    letter(fig, size, 5.4, 2.12, letters[4])
+    title(5.63, 2.11, "All three neurons")
+    ax = axes_in(fig, size, 5.85, y1, 1.28, h)
+    x = np.arange(len(cells))
+    bars(ax, x - 0.2, [100 * q["ok_real"].mean() for q in cells.values()], NEURON, 0.37)
+    bars(ax, x + 0.2, [100 * q["ok_lif"].mean() for q in cells.values()], MODEL, 0.37)
     percent_axis(ax, 20)
-    ax.set(xlim=(-0.7, 0.7), xticks=[0], xticklabels=["All"], ylabel="Correct (%)")
+    ax.set(xlim=(-0.5, len(cells) - 0.5), xticks=x, xticklabels=list(cells), xlabel="Neuron")
 
     # key
     yk = 0.09 / size[1]
@@ -470,49 +474,76 @@ def swap(fig, r3, r5, letters=("",) * 5):
         fig.text((xk + 0.15) / size[0], yk, s, fontsize=7.5, va="center_baseline")
     fig.add_artist(plt.Line2D([2.6 / size[0], 2.82 / size[0]], [yk, yk], color=MUTED,
                               lw=1.1, dashes=(5, 3.3), transform=fig.transSubfigure))
-    fig.text(2.89 / size[0], yk, "Chance (33%; 20% for five digits)", fontsize=7.5,
+    fig.text(2.89 / size[0], yk, "Chance (20%)", fontsize=7.5,
              va="center_baseline")
 
 
-TRAINING = (W, 2.2)
+TRAINING = (W, 3.8)
 
 
-def training(fig, r3, r5, letters=("", "")):
+def training(fig, r, letters=("",) * 3):
     size = TRAINING
-    ep = np.arange(len(r3["test_acc"]))
-    ax = axes_in(fig, size, 0.55, 0.45, 2.45, 1.4)
-    letter(fig, size, 0.05, size[1] - 0.03, letters[0])
-    ax.set_title("Accuracy on test images", loc="left", fontweight="bold", pad=8)
-    for r, col, name in ((r3, INK, "3 digits"), (r5, "#8c8c8c", "5 digits")):
-        a = 100 * np.array(r["test_acc"])
-        ax.plot(ep, a, color=col, lw=1.6)
-        ax.plot(0, a[0], "o", ms=5.5, mfc="white", mec=col, mew=1.4)
-        ax.annotate(name, (ep[-1], a[-1]), (5, 0), textcoords="offset points",
-                    va="center", fontsize=7.5)
-    ax.set(ylim=(0, 105), yticks=[0, 50, 100], xlim=(-1, 30), xticks=[0, 10, 20, 30],
-           xlabel="Epoch (0 = before training)", ylabel="Correct (%)")
-    ax.yaxis.grid(True, color=GRID, lw=0.8)
-    ax.set_axisbelow(True)
+    for x0, runs, n, l, text in ((0.55, THREE, 3, letters[0], "3 digits, steady current"),
+                                 (4.2, FIVE, 5, letters[1], "5 digits, timed current")):
+        ax = axes_in(fig, size, x0, 2.25, 2.45, 1.25)
+        letter(fig, size, x0 - 0.5, size[1] - 0.03, l)
+        ax.set_title(f"Learning from scratch: {text}", loc="left", fontweight="bold", pad=8)
+        ends = []
+        for name, ts in runs.items():
+            t, neuron, control = learning(ts)
+            ax.plot(t, 100 * control, color="#a3a3a3", lw=1.2)
+            ax.plot(t, 100 * neuron, color=NEURON, lw=1.5)
+            ends.append([100 * neuron[-1], t[-1], name])
+        ends.sort()
+        for i, (y, t, name) in enumerate(ends):
+            # keep labels that sit side by side at least 9 points of accuracy apart
+            y_text = max([y] + [e[3] + 9 for e in ends[:i] if abs(t - e[1]) < 100])
+            ends[i].append(y_text)
+            ax.annotate(name, (t, y), (t + 25, y_text), textcoords="data", va="center",
+                        fontsize=7.5, color=NEURON)
+        ax.axhline(100 / n, color=MUTED, lw=1.1, dashes=(5, 3.3), zorder=0)
+        ax.set(ylim=(0, 105), yticks=[0, 50, 100], xlim=(0, 1600 if n == 3 else 960),
+               xlabel="Training trials", ylabel="Correct (%)",
+               xticks=[0, 500, 1000, 1500] if n == 3 else [0, 300, 600, 900])
+        ax.yaxis.grid(True, color=GRID, lw=0.8)
+        ax.set_axisbelow(True)
+    for x, col, s in ((0.55, NEURON, "learns through the neuron (A to D)"),
+                      (2.75, "#a3a3a3", "only the decoder learns")):
+        fig.add_artist(plt.Line2D([x / size[0], (x + 0.2) / size[0]], [1.78 / size[1]] * 2,
+                                  color=col, lw=1.6, transform=fig.transSubfigure))
+        fig.text((x + 0.27) / size[0], 1.78 / size[1], s, fontsize=7.5, va="center")
+    fig.add_artist(plt.Line2D([4.35 / size[0], 4.57 / size[0]], [1.78 / size[1]] * 2, color=MUTED,
+                              lw=1.1, dashes=(5, 3.3), transform=fig.transSubfigure))
+    fig.text(4.64 / size[0], 1.78 / size[1], "chance", fontsize=7.5, va="center")
 
-    ax = axes_in(fig, size, 4.2, 0.45, 2.45, 1.4)
-    letter(fig, size, 3.7, size[1] - 0.03, letters[1])
-    ax.set_title("Current the network sent (3 digits)", loc="left", fontweight="bold",
-                 pad=8)
-    for c, d in enumerate(r3["digits"]):
-        y = r3["current"][:, c]
-        ax.plot(ep, y, color=INK, lw=1.6)
-        ax.axhline(y[0], color=PALE, lw=0.9, dashes=(4, 3), zorder=0)
-        ax.plot(0, y[0], "o", ms=5.5, mfc="white", mec=INK, mew=1.4)
-        ax.annotate(f"digit {d}", (ep[-1], y[-1]), (5, 0), textcoords="offset points",
-                    va="center", fontsize=7.5)
-    ax.set(ylim=(-60, 300), yticks=[0, 100, 200, 300], xlim=(-1, 30),
-           xticks=[0, 10, 20, 30], xlabel="Epoch (0 = before training)",
-           ylabel="Mean current (pA)")
+    # c: the current for each digit, early and late in training
+    letter(fig, size, 0.05, 1.55, letters[2])
+    fig.text(0.28 / size[0], 1.54 / size[1], "The current sent to neuron C, at the start "
+             "(grey) and at the end (black) of training", fontsize=8.5, fontweight="bold", va="top")
+    d = load_raw(FIVE["C"])
+    train = (d["phase"] == 0) & (d["arm"] == 0)
+    last = d["epoch"][train].max()
+    early, late = train & (d["epoch"] < 100), train & (d["epoch"] > last - 100)
+    n, gap = len(r["digits"]), 0.14
+    w, t = (W - 0.82 - (n - 1) * gap) / n, times(r)
+    for c, g in enumerate(r["digits"]):
+        ax = axes_in(fig, size, 0.72 + c * (w + gap), 0.45, w, 0.72)
+        ax.axhline(0, color=GRID, lw=0.8)
+        for m, col, lw in ((early, PALE, 1.4), (late, INK, 1.4)):
+            ax.plot(t, d["I_pA"][m & (d["label"] == c)].mean(0), color=col, lw=lw)
+        ax.set(xlim=(0, t[-1]), ylim=(-80, 190), yticks=[0, 150], xticks=[0, 50, 100],
+               xlabel="Time (ms)")
+        ax.annotate(f"Digit {g}", (1, 1), (0, 1), xycoords="axes fraction",
+                    textcoords="offset points", ha="right", va="bottom", fontsize=7.5)
+        if c == 0:
+            ax.set_ylabel("Current (pA)")
+        else:
+            ax.set_yticklabels([])
 
 
 # ---------------------------------------------------------------------------
 
-def save(name, parts, title):
+def save(name, parts, title, png=None):
     """``parts``: [(draw function, size, args)], stacked top to bottom."""
     gap = 0.15
     H = sum(p[1][1] for p in parts) + gap * (len(parts) - 1)
@@ -525,27 +556,39 @@ def save(name, parts, title):
         draw(sub, *args)
     out = os.path.join(HERE, name + ".svg")
     fig.savefig(out, metadata={"Title": title, "Date": None})
+    if png:
+        fig.savefig(os.path.join(png, name + ".png"), dpi=150)
     plt.close(fig)
     print("wrote", os.path.relpath(out, ROOT))
 
 
 def main():
-    r3 = load_run("171552", "171521", "171225")
-    r5 = load_run("172738", "172618", "172545")
-    for name, r in (("3 digits", r3), ("5 digits", r5)):
-        s = {k: f"{100 * r[k].mean():.1f}% [{', '.join(f'{100 * c:.0f}' for c in boot_ci(r[k]))}]"
-             for k in ("acc_real", "acc_lif", "self", "cross")}
-        print(f"{name}: {len(r['label'])} trials, {len(r['y_img'])} images", s)
+    p = argparse.ArgumentParser()
+    p.add_argument("--png-dir", default=None, help="Also write PNG previews here.")
+    png = p.parse_args().png_dir
+    torch.set_num_threads(2)
+    cells = {c: load_run(ts) for c, ts in FIVE.items()}
+    r = cells["C"]
+    for c, q in cells.items():
+        s = {k: f"{100 * q[k].mean():.1f}% [{', '.join(f'{100 * v:.0f}' for v in boot_ci(q[k]))}]"
+             for k in ("ok_real", "ok_lif", "self", "cross")}
+        print(f"neuron {c}: {len(q['label'])} images", s)
+    for c, ts in [*THREE.items(), *FIVE.items()]:
+        t, a, b = learning(ts)
+        print(f"learning {ts} neuron {c}: through", (100 * a).round().astype(int).tolist(),
+              "decoder only", (100 * b).round().astype(int).tolist())
 
-    save("fig1_schematic", [(schematic, SCHEMATIC, (r3,))],
-         "A living neuron inside an artificial network")
-    save("fig2_trials", [(trials, TRIALS, (r3,))], "What the neuron does for each digit")
-    save("fig3_swap", [(swap, SWAP, (r3, r5, "abcde"))],
-         "Swapping the neuron for a model of it")
-    save("fig4_training", [(training, TRAINING, (r3, r5, "ab"))], "Training on the rig")
-    save("pitch_combined", [(schematic, SCHEMATIC, (r3, "a")), (trials, TRIALS, (r3, "b")),
-                            (swap, SWAP, (r3, r5, "cdefg"))],
-         "A living neuron inside an artificial network, and a model in its place")
+    for name, parts, title in (
+            ("fig1_schematic", [(schematic, SCHEMATIC, (r,))],
+             "A living neuron inside a spiking network"),
+            ("fig2_trials", [(trials, TRIALS, (r,))], "What the neuron does for each digit"),
+            ("fig3_swap", [(swap, SWAP, (r, cells, "abcde"))],
+             "Swapping the neuron for a model of it"),
+            ("fig4_training", [(training, TRAINING, (r, "abc"))], "Learning from scratch"),
+            ("pitch_combined", [(schematic, SCHEMATIC, (r, "a")), (trials, TRIALS, (r, "b")),
+                                (swap, SWAP, (r, cells, "cdefg"))],
+             "A living neuron inside a spiking network, and a model in its place")):
+        save(name, parts, title, png)
 
 
 if __name__ == "__main__":

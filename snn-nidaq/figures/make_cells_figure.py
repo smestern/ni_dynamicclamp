@@ -58,8 +58,9 @@ def final(d, arm=0):
 
 # --- the same currents into two model neurons -------------------------------
 
-def lif_with_recovery(tau, rheo, half, width, rmax, ky=2.0):
-    """LIF that, after a spike, must first recover; recovery slows with current."""
+def lif_with_recovery(tau, rheo, half, width, rmax, ky=2.0, EL=-0.07, R=2e-4):
+    """LIF that, after a spike, must first recover; recovery slows with current.
+    Its voltage (``EL`` volts, ``R`` volts per pA) is held at threshold meanwhile."""
     st = dict(v=0.0, y=0.0, ready=True, rec=0.0, up=0)
 
     def sim(I, dt, spk_out=None):
@@ -67,7 +68,7 @@ def lif_with_recovery(tau, rheo, half, width, rmax, ky=2.0):
         for i in I:
             v += ms / tau * (i - v)
             y += ms / ky * (i - y)
-            z = -0.07
+            z = EL + R * min(v, rheo)
             if up > 0:
                 up, z = up - 1, 0.02
             elif ready:
@@ -95,7 +96,8 @@ def fit_recovery(name, cell, p):
                              (1.0, 1.5))
     for tau, rheo, k in grid:
         kw = dict(tau=tau, rheo=rheo, half=p["rearm_half_pA"], width=p["rearm_width_pA"],
-                  rmax=k * p["rearm_max_Hz"])
+                  rmax=k * p["rearm_max_Hz"], EL=cell["V_rest_mV"] * 1e-3,
+                  R=cell["R_MOhm"] * 1e-6)
         f = lif_with_recovery(**kw)
         err = sum(np.abs(count(np.array(f([0.0] * 400 + I[i].tolist(), 1e-4))[400:])
                          - target[i]).sum() for i in pick)
@@ -125,7 +127,7 @@ def swaps(name, d):
     finally:
         dummy._simulate = plain
         clamp.close()
-    print(f"cell {name}: recovery model", {k: round(float(v), 1) for k, v in kw.items()})
+    print(f"cell {name}: recovery model", {k: round(float(v), 4) for k, v in kw.items()})
     return out
 
 

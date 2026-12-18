@@ -26,6 +26,18 @@ The package hooks itself into brian2 standalone code generation, and cross compi
 
 [snn-nidaq/](snn-nidaq/) wraps the clamp as a PyTorch `nn.Module` (`NiDAQClampLayer`) so a real cell can sit inside a training loop. It includes an MNIST cell-as-bottleneck classifier and a proxy-neuron fitting tool. See [snn-nidaq/README.md](snn-nidaq/README.md) for which script to run when.
 
+
+## Backprop Across a real ex vivo neuron
+
+Backprop. across a ex vivo neuron has been achieved. The basic setup is using a SNN with a ex vivo neuron patched. Then, a forward pass is fed through the ex vivo neuron in real time. The back pass is fed backwards through the proxy 'digital twin of the real neuron'. 
+![](snn-nidaq/figures/fig1_schematic.svg)
+
+Below I have plotted the performance I have achieved on a ex vivo neuron:
+
+![](snn-nidaq/figures/fig4_training.svg)
+![](snn-nidaq/figures/fig2_trials.svg)
+
+
 ## Benchmarking
 
 A small benchmark suite under `benchmarks/` measures how clamp performance scales with **network size** and **clock rate** (`defaultclock.dt`). Each benchmark point compiles a parameterized LIF E/I network through the standard Brian2 + NI-DAQ pipeline and reports mean step time, jitter (std / p99), real-time factor, and accumulated `total_debt` from `interface.cpp`. Hardware (Dev1) must be reachable.
@@ -71,3 +83,4 @@ Stable through N=2,000 (mean ≈ 20.1–20.3 µs, rt_factor ≤ 1.014). At N=5,0
 50 kHz (`dt=0.02 ms`) holds at rt_factor 1.006, mean/p99 tracking the dt-budget diagonal. 100 kHz (`dt=0.01 ms`) falls behind (rt_factor 1.34) — DAQ round-trip bound, not expected to close without buffered/streamed I/O.
 
 > **Clocksource note:** these numbers depend on the host clocksource being `tsc`. A clocksource-watchdog false positive (common on some AMD boards) can silently demote the kernel to `hpet`, making every `clock_gettime()` call in the busy-wait loop ~60× slower (~1.2 µs vs. ~20 ns) and pushing step time over budget well before 50 kHz. Check with `cat /sys/devices/system/clocksource/clocksource0/current_clocksource` before trusting a regression here; fix via `tsc=reliable` on the kernel boot line if it's stuck on `hpet`.
+
