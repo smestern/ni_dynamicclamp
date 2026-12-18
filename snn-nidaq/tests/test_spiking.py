@@ -211,3 +211,39 @@ def test_ctrl_c_keeps_the_trial_count():
             cmp.train([Stub()], data, a)
     finally:
         cmp.test_interleaved = real
+
+
+def test_windows_tile_the_trial_and_bound_the_units(clamp):
+    net = SpikingClassifier(clamp, num_classes=3, num_hidden=40, num_steps=1000, unit_window_ms=15)
+    for sel in (net.exc, ~net.exc):
+        assert (net.slot[:, sel].sum(1) >= 1).all()         # E and I both cover every ms
+    S = net.encode(torch.rand(4, 784))
+    assert S.sum() > 0 and (S * (1 - net.slot)[:, None]).sum() == 0
+
+
+def test_rearming_twin_prefers_pauses():
+    import json
+    import os
+    import common
+    from cell_twin import RearmingTwin
+    with open(os.path.join(common.HERE, "cells/rearm_20261217.json")) as f:
+        twin = RearmingTwin(0.1, rearm=json.load(f))
+    steady = torch.full((2000, 1), 200.0, requires_grad=True)
+    pulsed = torch.where(torch.arange(2000) % 300 < 200, 200.0, 0.0).unsqueeze(1)
+    n = twin(steady, torch.zeros(1))[1].sum()
+    assert 1 < n < 3 and 5 < twin(pulsed, torch.zeros(1))[1].sum() < 8      # cell: 2 and 7
+    n.backward()
+    assert steady.grad[500:1500].sum() < 0                  # steady drive: less is more
+
+
+def test_pulse_protocol_and_rearm_fit_recover_a_known_cell():
+    import calibrate_pulses as cp
+    from cell_twin import bin_sum, fit_rearm, rearm_spikes
+    I, kind, _ = cp.protocol(40.0, 175.0, 3, 40)
+    assert I.min() == 0 and I.max() == 175 and I.shape == (200, 76)
+    true = dict(tau_ms=6.0, threshold_pA=70.0, gain_Hz_per_pA=10.0, rearm_max_Hz=200.0,
+                rearm_half_pA=50.0, rearm_tau_ms=5.0, rearm_width_pA=25.0, soft_pA=10.0)
+    X = torch.tensor(I)
+    C = bin_sum(rearm_spikes(X, true), 10)
+    got = bin_sum(rearm_spikes(X, fit_rearm(I, C, 45.0)), 10)
+    assert torch.corrcoef(torch.stack([got.flatten(), C.flatten()]))[0, 1] > 0.97

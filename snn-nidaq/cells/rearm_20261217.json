@@ -1,0 +1,11 @@
+{
+  "tau_ms": 5.663581013637164,
+  "threshold_pA": 125.29181226976966,
+  "gain_Hz_per_pA": 12.295150735230553,
+  "rearm_max_Hz": 225.4889850912353,
+  "rearm_half_pA": 59.550001929814925,
+  "rearm_tau_ms": 4.142025040548383,
+  "rearm_width_pA": 36.09650347778196,
+  "soft_pA": 20.0,
+  "source": "cell B, 2026-12-17: runs/20261217_193640_rhythm_A.npz and the steady/20-10 ms trials of runs/20261217_193804_rhythm_BC.npz"
+}

@@ -53,7 +53,7 @@ import torch
 import torch.nn as nn
 
 import common
-from cell_twin import fit_spike_model
+from cell_twin import RearmingTwin, fit_spike_model
 from classifier_model import make_mnist_subset
 from replay import TrialBuffer, bin_counts, count_report, replay_head
 from spiking_model import SpikingClassifier
@@ -62,7 +62,7 @@ ARMS = ("neuron", "decoder", "model")
 PHASES = ("train", "monitor", "final", "repeat")
 REFIT_KEYS = ("fI_slope_Hz_per_pA", "tau_spk_ms")
 NET_KEYS = ("num_hidden", "num_steps", "max_abs_pA", "neg_abs_pA", "rate_hz", "psc_pA",
-            "psc_max_pA", "rate_max_hz")
+            "psc_max_pA", "rate_max_hz", "unit_window_ms", "pulses", "rhythm_ms")
 RIG_KEYS = ("cell", "dummy_from_cell", "max_cell_min", "settle_ms", "scalefactor_in",
             "scalefactor_out", "ai_chan", "ao_chan", "neg_mV")
 
@@ -102,13 +102,27 @@ def parse_args(argv=None):
     g = p.add_argument_group("network and learning")
     g.add_argument("--num-hidden", type=int, default=64)
     g.add_argument("--num-steps", type=int, default=1000, help="0.1 ms steps per trial.")
+    g.add_argument("--pulses", type=int, default=0,
+                   help="Split the trial into this many current pulses (--rhythm-ms), each "
+                        "with its own --num-hidden units. Sets --num-steps. 0 = off.")
+    g.add_argument("--rhythm-ms", type=int, nargs=2, default=[20, 10], metavar=("ON", "OFF"),
+                   help="Pulse length, and the gap at 0 pA before each pulse.")
+    g.add_argument("--unit-window-ms", type=int, default=0,
+                   help="Each hidden unit responds only in its own window of this length; "
+                        "the latencies tile the trial. 0 = units respond throughout.")
+    g.add_argument("--rearm", type=str, default=None, metavar="JSON",
+                   help="Train through a twin that has to be released before it can spike "
+                        "again, e.g. cells/rearm_20261217.json. It is not refitted.")
+    g.add_argument("--unit-hz", type=float, default=None,
+                   help="Rate of the starting units (default 30; 60 with --unit-window-ms).")
     g.add_argument("--rate-hz", type=float, default=100.0, help="Rate of a white pixel.")
     g.add_argument("--psc-pA", type=float, default=10.0,
                    help="Peak postsynaptic current for a weight of 1.")
     g.add_argument("--psc-max-pA", type=float, default=60.0,
                    help="Largest postsynaptic current any unit may have.")
-    g.add_argument("--rate-max-hz", type=float, default=60.0,
-                   help="Units firing faster than this are penalised.")
+    g.add_argument("--rate-max-hz", type=float, default=None,
+                   help="Units firing faster than this are penalised (default 60; 120 with "
+                        "--unit-window-ms).")
     g.add_argument("--start-pA", type=float, default=None,
                    help="Mean current of the starting network (default 1.8 x rheobase).")
     g.add_argument("--max-abs-pA", type=float, default=None,
@@ -133,6 +147,12 @@ def resolve(args):
     if args.backend == "real" and not args.cell:
         raise SystemExit("--backend real needs --cell: run calibrate_cell.py on this cell first")
     explicit = common.explicit_op(args)
+    for k, v in (("unit_hz", 30.0), ("rate_max_hz", 60.0)):
+        if getattr(args, k) is None:
+            setattr(args, k, 2 * v if args.unit_window_ms else v)
+    if args.pulses:
+        args.num_steps = int(round(args.pulses * sum(args.rhythm_ms) / common.DT_MS))
+        args.num_hidden *= args.pulses
     for src in (common.PRESETS[args.backend], common.DEFAULTS):
         for k in RIG_KEYS:
             if getattr(args, k, None) is None and src.get(k) is not None:
@@ -182,7 +202,7 @@ def load_images(args, n_tune: int = 60):
 
 def build_net(cfg: dict, daq) -> SpikingClassifier:
     return SpikingClassifier(daq, num_classes=len(cfg["digits"]),
-                             **{k: cfg[k] for k in NET_KEYS})
+                             **{k: cfg[k] for k in NET_KEYS if k in cfg})
 
 
 class Arm:
@@ -230,10 +250,14 @@ class Arm:
         """Fit the twin's spike slope and filter to this arm's recent trials."""
         I, C, _ = self.buf.arrays()
         twin = self.net.daq.twin
+        if isinstance(twin, RearmingTwin):
+            return
+        # A short pulse needs more current than the long calibration steps did.
+        keys = REFIT_KEYS + ("rheobase_pA",) * bool(self.net.pulses)
         new, _ = fit_spike_model(I, C, SpikingClassifier.ENC_DT_MS, twin.params,
-                                 fit=REFIT_KEYS, steps=100, max_trials=300)
+                                 fit=keys, steps=100, max_trials=300)
         if new is not None:
-            twin.set_params(**{k: new[k] for k in REFIT_KEYS})
+            twin.set_params(**{k: new[k] for k in keys})
 
 
 @torch.no_grad()
@@ -376,7 +400,7 @@ def main():
     # One random network, scaled to a working start; every arm begins as a copy.
     stand_in = stand_in_clamp(args, cell)
     start = build_net(config, stand_in)
-    info = start.tune_(data["tune"], net_pA=args.start_pA)
+    info = start.tune_(data["tune"], net_pA=args.start_pA, unit_hz=args.unit_hz)
     print("[start] " + "  ".join(f"{k} {v:.0f}" for k, v in info.items()))
     init = copy.deepcopy(start.state_dict())
     rows, arms = [], {}

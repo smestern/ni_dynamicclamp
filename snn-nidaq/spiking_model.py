@@ -144,6 +144,21 @@ class SpikingClassifier(nn.Module):
         Excitatory and inhibitory synaptic kinetics.
     rate_max_hz : float
         :meth:`rate_loss` penalises units that fire faster than this.
+    unit_window_ms : int
+        0 (default): a unit may fire for the whole trial. W > 0: each unit
+        responds only in its own W ms, and the latencies of the excitatory and
+        of the inhibitory units each tile the trial. A static image then gives a
+        flat current at the start, but learning can shape it in time, with
+        the lows made by inhibition. Units that respond throughout cannot do that.
+    pulses, rhythm_ms : int, (on, off)
+        0 (default): the current runs for the whole trial. N > 0: a rhythm
+        shuts the current off for ``off`` ms before each of N pulses of ``on``
+        ms, and the hidden units are split into N groups, one per pulse, so
+        that each pulse can be strong or weak on its own. ``num_steps`` must be
+        ``N * (on + off)`` ms. Cell B of 2026-12-17 fired at most ~4 shrinking
+        spikes under steady current, but followed every 20 ms pulse of
+        >= 150 pA with one full spike when the current stopped for 10 ms in
+        between. Rates are then counted within a unit's own slot.
     """
 
     readout = "spikes"
@@ -156,7 +171,8 @@ class SpikingClassifier(nn.Module):
                  tau_e_ms=(0.5, 5.0), tau_i_ms=(1.0, 10.0), frac_exc: float = 0.8,
                  tau_syn_ms: float = 5.0, tau_mem_ms: float = 10.0,
                  refractory_ms: int = 2, rate_max_hz: float = 60.0,
-                 decoder_hidden: int = 32, n_bins: int = 10, num_inputs: int = 28 * 28):
+                 decoder_hidden: int = 32, n_bins: int = 10, num_inputs: int = 28 * 28,
+                 unit_window_ms: int = 0, pulses: int = 0, rhythm_ms=(20, 10)):
         super().__init__()
         ratio = self.ENC_DT_MS / daq.dt_ms
         if ratio < 1 or abs(ratio - round(ratio)) > 1e-6 or num_steps % int(round(ratio)):
@@ -176,7 +192,30 @@ class SpikingClassifier(nn.Module):
         n_exc = int(round(frac_exc * num_hidden))
         self.register_buffer("exc", torch.arange(num_hidden) < n_exc)
         self.w = nn.Parameter(0.5 + torch.rand(num_hidden))     # |w| * psc_pA = peak PSC
-        self.head = SpikingDecoder(num_classes, self.T_enc, hidden=decoder_hidden)
+        self.head = SpikingDecoder(num_classes, self.T_enc, hidden=decoder_hidden,
+                                   n_delays=max(10, self.T_enc // 10))
+
+        self.pulses = int(pulses)
+        gate = slot = None
+        if unit_window_ms and pulses:
+            raise ValueError("use unit_window_ms or pulses, not both")
+        if unit_window_ms:
+            W, half = int(unit_window_ms), int(unit_window_ms) // 2
+            lat = torch.zeros(num_hidden)
+            for sel in (self.exc, ~self.exc):
+                lat[sel] = torch.linspace(-half, self.T_enc - half - 1, int(sel.sum()))
+            t = torch.arange(self.T_enc).unsqueeze(1)
+            slot = ((t >= lat) & (t < lat + W)).to(torch.get_default_dtype())
+        if self.pulses:
+            on, off = (int(v) for v in rhythm_ms)
+            if self.T_enc != self.pulses * (on + off):
+                raise ValueError("num_steps must be pulses * (on + off) ms")
+            t = torch.arange(self.T_enc)
+            gate = (t % (on + off) >= off).float().repeat_interleave(self.ratio).unsqueeze(1)
+            slot = (t // (on + off)).unsqueeze(1) == torch.arange(num_hidden) % self.pulses
+            slot = slot.to(torch.get_default_dtype())
+        self.register_buffer("gate", gate, persistent=False)    # (num_steps, 1): current on
+        self.register_buffer("slot", slot, persistent=False)    # (T_enc, H): unit may fire
 
         # Not persistent: the rails and the kernels belong to this run.
         neg = max_abs_pA if neg_abs_pA is None else neg_abs_pA
@@ -198,6 +237,8 @@ class SpikingClassifier(nn.Module):
         for t in range(self.T_enc):
             i = self.a * i + cur[t]
             m = (self.b * m + i) * (ref <= 0)
+            if self.slot is not None:
+                m = m * self.slot[t]                        # held at rest outside its slot
             o = spike(m - 1.0)
             fired = o.detach()
             m = m * (1.0 - fired)                           # reset to rest
@@ -226,7 +267,13 @@ class SpikingClassifier(nn.Module):
 
     def squash(self, drive: torch.Tensor) -> torch.Tensor:
         hi, lo = self.max_abs_pA, self.neg_abs_pA
-        return torch.where(drive >= 0, hi * torch.tanh(drive / hi), lo * torch.tanh(drive / lo))
+        I = torch.where(drive >= 0, hi * torch.tanh(drive / hi), lo * torch.tanh(drive / lo))
+        return I if self.gate is None else I * self.gate
+
+    def unit_rates(self, S: torch.Tensor) -> torch.Tensor:
+        """Mean rate of each unit in Hz, within its own slot if it has one."""
+        n = S.shape[0] if self.slot is None else self.slot.sum(0).clamp_min(1)
+        return S.mean(1).sum(0) / n * 1000.0 / self.ENC_DT_MS
 
     # ---------- penalties and constraints ----------
 
@@ -236,7 +283,7 @@ class SpikingClassifier(nn.Module):
 
     def rate_loss(self, S: torch.Tensor) -> torch.Tensor:
         """Zero while every unit's mean rate is below ``rate_max_hz``."""
-        hz = S.mean((0, 1)) * 1000.0 / self.ENC_DT_MS
+        hz = self.unit_rates(S)
         return ((hz / self.rate_max_hz - 1).clamp_min(0)).pow(2).mean()
 
     @torch.no_grad()
@@ -255,21 +302,22 @@ class SpikingClassifier(nn.Module):
         Returns the resulting rates and currents.
         """
         for _ in range(iters):
-            hz = self.encode(x).mean((0, 1)) * 1000.0 / self.ENC_DT_MS
+            hz = self.unit_rates(self.encode(x))
             gain = ((unit_hz + 1.0) / (hz + 1.0)).pow(0.3).clamp(0.7, 1.4)
             self.fc1.weight.mul_(gain.unsqueeze(1))
             # A unit that mostly gets negative input cannot be fixed by scaling.
             self.fc1.bias.add_(0.004 * (hz < 0.2 * unit_hz))
         S = self.encode(x)
-        skip = self.num_steps // 5                          # after the onset
+        skip = (torch.arange(self.num_steps) >= self.num_steps // 5 if self.gate is None
+                else self.gate[:, 0] > 0)                   # after the onset / in the pulses
         E, I = self.synaptic_current(S)
-        self.w[self.exc] *= (net_pA + inh_pA) / E[skip:].mean().clamp_min(1e-3)
-        self.w[~self.exc] *= inh_pA / I[skip:].mean().clamp_min(1e-3)
+        self.w[self.exc] *= (net_pA + inh_pA) / E[skip].mean().clamp_min(1e-3)
+        self.w[~self.exc] *= inh_pA / I[skip].mean().clamp_min(1e-3)
         self.project_()
         E, I = self.synaptic_current(S)
         amp = self.w * self.psc_pA
-        return dict(unit_hz=float(S.mean() * 1000.0), exc_pA=float(E[skip:].mean()),
-                    inh_pA=float(I[skip:].mean()), psc_median_pA=float(amp.median()),
+        return dict(unit_hz=float(self.unit_rates(S).mean()), exc_pA=float(E[skip].mean()),
+                    inh_pA=float(I[skip].mean()), psc_median_pA=float(amp.median()),
                     psc_max_pA=float(amp.max()))
 
     # ---------- forward ----------

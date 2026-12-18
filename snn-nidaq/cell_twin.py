@@ -139,6 +139,94 @@ class CellTwin(nn.Module):
         return V, rate * (self.dt_ms * 1e-3)
 
 
+class RearmingTwin(CellTwin):
+    """Twin of a cell that must be let go before it can spike again.
+
+    ``CellTwin`` says that more current always gives more spikes. Cell B of
+    2026-12-17 did the opposite: at 200 pA it fired 2 spikes in 200 ms when the
+    current was steady, and 7 when it paused for 10 ms after every 20 ms. Here
+    the cell is armed or not. Armed, it fires at a rate that rises with the
+    current; a spike disarms it; it re-arms at a rate that *falls* with the
+    current. ``h`` is the probability of being armed, in 1 ms steps::
+
+        fired = h * (1 - exp(-lam(I)));   h += (1 - h) * (1 - exp(-rec(I))) - fired
+
+    ``rearm``: tau_ms, threshold_pA, gain_Hz_per_pA (firing), rearm_max_Hz,
+    rearm_half_pA, rearm_tau_ms, rearm_width_pA (recovery), soft_pA (surrogate
+    width; wider than the fit, so that silent trials keep a gradient). They come
+    from ``calibrate_pulses.py`` (:func:`fit_rearm`) and stay fixed during a run.
+    """
+
+    def __init__(self, dt_ms: float, *, rearm: Mapping, **kw):
+        super().__init__(dt_ms, **kw)
+        self.rearm = {k: float(v) for k, v in rearm.items() if isinstance(v, (int, float))}
+        n = round(1.0 / self.dt_ms)
+        if n < 1 or abs(n * self.dt_ms - 1.0) > 1e-6:
+            raise ValueError("dt_ms must divide 1 ms")
+        self._n = n
+
+    def forward(self, I: torch.Tensor, baseline_V: torch.Tensor):
+        V, _ = super().forward(I, baseline_V)
+        n, (T, B) = self._n, I.shape
+        if T % n:
+            raise ValueError("the trial must be a whole number of ms")
+        f = rearm_spikes(I.reshape(T // n, n, B).mean(1), self.rearm)
+        return V, f.repeat_interleave(n, 0) / n
+
+
+def rearm_spikes(I_ms: torch.Tensor, p: Mapping) -> torch.Tensor:
+    """Expected spikes per ms, ``(T, B)``, for a current in 1 ms steps. ``p`` as
+    in :class:`RearmingTwin`, floats or 0-d tensors (then differentiable)."""
+    x, y = (_lowpass(I_ms, torch.as_tensor(p[k], dtype=I_ms.dtype), 1.0)
+            for k in ("tau_ms", "rearm_tau_ms"))
+    lam = soft_rate(x, p["threshold_pA"], p["gain_Hz_per_pA"], p["soft_pA"]) * 1e-3
+    rec = p["rearm_max_Hz"] * torch.sigmoid((p["rearm_half_pA"] - y) / p["rearm_width_pA"]) * 1e-3
+    fire, back = 1 - torch.exp(-lam), 1 - torch.exp(-rec)
+    h, out = torch.ones_like(I_ms[0]), []
+    for t in range(I_ms.shape[0]):
+        f = h * fire[t]
+        h = h - f + (1 - h) * back[t]
+        out.append(f)
+    return torch.stack(out)
+
+
+REARM_KEYS = ("tau_ms", "threshold_pA", "gain_Hz_per_pA", "rearm_max_Hz", "rearm_half_pA",
+              "rearm_tau_ms", "rearm_width_pA")
+
+
+def fit_rearm(I_ms, counts, rheobase_pA: float, *, bin_ms: int = 10, steps: int = 250,
+              lr: float = 0.05, soft_pA: float = 10.0) -> dict:
+    """Fit :func:`rearm_spikes` to recorded trials by Poisson likelihood.
+    ``I_ms`` (T, N) pA in 1 ms steps, ``counts`` (N, T / bin_ms) spikes."""
+    I = torch.as_tensor(np.asarray(I_ms), dtype=torch.float64)
+    C = torch.as_tensor(np.asarray(counts), dtype=torch.float64)
+    r = float(rheobase_pA)
+    start = torch.tensor([math.log(5.0), 1.25 * r, math.log(3.0), math.log(80.0), r,
+                          math.log(7.0), math.log(25.0)], dtype=torch.float64)
+    scale = torch.tensor([1.0, 20.0, 1.0, 1.0, 20.0, 1.0, 1.0], dtype=torch.float64)
+
+    def unpack(z):
+        u = start + scale * z
+        v = [u[i] if k in ("threshold_pA", "rearm_half_pA") else torch.exp(u[i])
+             for i, k in enumerate(REARM_KEYS)]
+        return dict(zip(REARM_KEYS, v), soft_pA=soft_pA)
+
+    with torch.enable_grad():
+        z = torch.zeros(7, dtype=torch.float64, requires_grad=True)
+        opt = torch.optim.Adam([z], lr=lr)
+        for _ in range(steps):
+            opt.zero_grad()
+            pred = bin_sum(rearm_spikes(I, unpack(z)), bin_ms) + 1e-6
+            (pred - C * torch.log(pred)).mean().backward()
+            opt.step()
+    return {k: float(v) for k, v in unpack(z.detach()).items()}
+
+
+def bin_sum(x: torch.Tensor, bin_ms: int) -> torch.Tensor:
+    """``(T, N)`` per ms -> ``(N, T / bin_ms)`` per bin."""
+    return x.reshape(x.shape[0] // bin_ms, bin_ms, -1).sum(1).T
+
+
 def softrect(x: torch.Tensor) -> torch.Tensor:
     """Smooth rectifier ``(x + sqrt(x^2 + 1)) / 2`` with algebraic (not
     exponential) tails, so the slope below threshold never vanishes."""

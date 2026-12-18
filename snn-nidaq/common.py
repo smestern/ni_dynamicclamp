@@ -17,7 +17,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from cell_twin import CellTwin, DEFAULT_TWIN
+from cell_twin import CellTwin, DEFAULT_TWIN, RearmingTwin
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DT_MS = 0.1
@@ -303,6 +303,10 @@ def build_clamp(args, cell: dict, *, runtime_s: float = 2.0, grad_mode=None):
             ni_torch_dummy.set_cell(**lif_from_cell(cell))
         else:
             ni_torch_dummy.reset_cell()
+    twin = CellTwin.from_cell(DT_MS, cell)
+    if getattr(args, "rearm", None):
+        with open(os.path.join(HERE, args.rearm)) as f:
+            twin = RearmingTwin(DT_MS, rearm=json.load(f), **twin.params)
     return NiDAQClampLayer(
         dt_ms=DT_MS,
         scalefactor_in=args.scalefactor_in,
@@ -313,7 +317,7 @@ def build_clamp(args, cell: dict, *, runtime_s: float = 2.0, grad_mode=None):
         spike_thresh_mV=args.spike_thresh_mV,
         settle_ms=args.settle_ms,
         grad_mode=grad_mode or args.grad_mode,
-        twin=CellTwin.from_cell(DT_MS, cell),
+        twin=twin,
         use_dummy=args.backend == "dummy",
     )
 
