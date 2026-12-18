@@ -1,4 +1,4 @@
-"""Figure 5: three patched neurons, recorded 2026-12-17 (fully spiking network).
+"""Figure 5: four patched neurons, recorded 2026-12-17 (fully spiking network).
 
     python figures/make_cells_figure.py [--png out.png]
 
@@ -19,11 +19,12 @@ CONTROL, RECOVERY = "#a3a3a3", "#f9b592"
 LAST_N = 300
 # (cell, digits, run). Cell A was lost before its final test, so panel a uses the last
 # LAST_N training images, each answered before the network learned from it.
-RUNS = [("A", 3, "20261217_173901"), ("B", 3, "20261217_190637"),
-        ("B", 5, "20261217_195038"), ("C", 5, "20261217_204358")]
+RUNS = [("A", 3, "20261217_173901"), ("B", 3, "20261217_190637"), ("D", 3, "20261217_222037"),
+        ("B", 5, "20261217_195038"), ("C", 5, "20261217_204358"), ("D", 5, "20261217_221030")]
 STEADY = {"B": "20261217_191918", "C": "20261217_205526"}
-TIMED = {"B": "20261217_195038", "C": "20261217_204358"}
-PULSES = {"B": "runs/20261217_193804_rhythm_BC.npz", "C": "runs/20261217_204336_rearm_traces.npz"}
+TIMED = {"B": "20261217_195038", "C": "20261217_204358", "D": "20261217_221030"}
+PULSES = {"B": "runs/20261217_193804_rhythm_BC.npz", "C": "runs/20261217_204336_rearm_traces.npz",
+          "D": "runs/20261217_221007_rearm_traces.npz"}
 
 
 def load(ts):
@@ -157,16 +158,20 @@ def key(ax, items, y=1.0, dx=0.0):
 
 def draw(fig, data, a, b, e):
     title = dict(loc="left", fontweight="bold", pad=19)
-    ax = axes_in(fig, SIZE, 0.5, 2.95, 3.35, 1.25)
+    ax = axes_in(fig, SIZE, 0.5, 2.95, 3.55, 1.25)
     letter(fig, SIZE, 0.05, SIZE[1] - 0.05, "a")
-    ax.set_title("Learning through the neuron, in three neurons", **title)
+    ax.set_title("Learning through the neuron, in four neurons", **title)
     columns(ax, a, (NEURON, CONTROL))
     key(ax, [(NEURON, "learns through the neuron", 0.5), (CONTROL, "only the decoder learns", 0)], 1.02)
     for g, (_, n, _) in enumerate(RUNS):
         ax.plot([g - 0.45, g + 0.45], [100 / n] * 2, color=INK, lw=1, dashes=(3, 2))
-    ax.annotate("chance", (3.45, 20), (2, 0), textcoords="offset points", fontsize=7,
+    ax.axvline(2.5, color=PALE, lw=0.8)
+    for x, text in ((1, "3 digits, steady current"), (4, "5 digits, timed current")):
+        ax.annotate(text, (x, 0), (0, -24), xycoords=("data", "axes fraction"),
+                    textcoords="offset points", ha="center", fontsize=7.5, color=MUTED)
+    ax.annotate("chance", (5.45, 20), (2, 0), textcoords="offset points", fontsize=7,
                 color=MUTED, va="center", annotation_clip=False)
-    ax.set_xticks(range(4), [f"Neuron {c}\n{n} digits" for c, n, _ in RUNS])
+    ax.set_xticks(range(len(RUNS)), [f"Neuron {c}" for c, _, _ in RUNS])
     ax.set_ylabel("Correct (%)")
 
     ax = axes_in(fig, SIZE, 5.0, 2.95, 2.1, 1.25)
@@ -211,7 +216,7 @@ def draw(fig, data, a, b, e):
     ax.set_title("Same currents into a model", **title)
     columns(ax, e, (NEURON, MODEL, RECOVERY), 0.25)
     key(ax, [(NEURON, "neuron", 0.31), (MODEL, "standard", 0.34), (RECOVERY, "+ recovery", 0)], 1.02)
-    ax.set_xticks(range(2), ["Neuron B", "Neuron C"])
+    ax.set_xticks(range(3), ["Neuron B", "Neuron C", "Neuron D"])
 
 
 def main():
@@ -226,15 +231,19 @@ def main():
         print(f"a: neuron {c}, {n} digits, {len(ok[0])} images: through the neuron %.1f [%.1f, %.1f]"
               % a[-1][0], "decoder %.1f [%.1f, %.1f]" % a[-1][1],
               "difference %.1f [%.1f, %.1f]" % ci(ok[0] - ok[1]))
-    data, b, e = {c: load(TIMED[c]) for c in "BC"}, [], []
-    for c in "BC":
-        d, o = data[c], load(STEADY[c])
-        m, mo = final(d), final(o)
-        assert np.array_equal(d["image"][m], o["image"][mo])
-        new, old = ((x["pred"] == x["label"])[i].astype(float) for x, i in ((d, m), (o, mo)))
-        b.append([ci(old), ci(new)])
-        print(f"b: neuron {c}: steady %.1f [%.1f, %.1f]" % b[-1][0],
-              "timed %.1f [%.1f, %.1f]" % b[-1][1], "difference %.1f [%.1f, %.1f]" % ci(new - old))
+    data, b, e = {c: load(TIMED[c]) for c in "BCD"}, [], []
+    for c, d in data.items():
+        m = final(d)
+        new = (d["pred"] == d["label"])[m].astype(float)
+        if c in STEADY:
+            o = load(STEADY[c])
+            mo = final(o)
+            assert np.array_equal(d["image"][m], o["image"][mo])
+            old = (o["pred"] == o["label"])[mo].astype(float)
+            b.append([ci(old), ci(new)])
+            print(f"b: neuron {c}: steady %.1f [%.1f, %.1f]" % b[-1][0],
+                  "timed %.1f [%.1f, %.1f]" % b[-1][1],
+                  "difference %.1f [%.1f, %.1f]" % ci(new - old))
         lif, rec = swaps(c, d)
         e.append([ci(new), ci(lif), ci(rec)])
         print(f"d: neuron {c}: standard %.1f [%.1f, %.1f]" % e[-1][1],
@@ -244,7 +253,7 @@ def main():
     fig = plt.figure(figsize=SIZE, facecolor="white")
     draw(fig, data, a, b, e)
     out = os.path.join(HERE, "fig5_cells.svg")
-    fig.savefig(out, metadata={"Title": "Three living neurons", "Date": None})
+    fig.savefig(out, metadata={"Title": "Four living neurons", "Date": None})
     if png:
         fig.savefig(png, dpi=170)
     print("wrote", os.path.relpath(out, ROOT))
